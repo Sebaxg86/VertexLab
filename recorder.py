@@ -1,9 +1,12 @@
-"""Race lifecycle and a pause-free analysis clock, independent from UDP/UI."""
+"""Race lifecycle and a pause-free analysis clock, independent from transport/UI."""
 import json
 import re
 import time
 import uuid
 from pathlib import Path
+
+from sims import get_adapter
+from sims.schema import SIM_FH6
 
 CATALOG_PATH = Path(__file__).parent/'cars.json'
 CARS = json.loads(CATALOG_PATH.read_text(encoding='utf-8')) if CATALOG_PATH.exists() else {}
@@ -17,11 +20,14 @@ class Recorder:
     PAUSE_AFTER = .6
     END_CONFIRM = 1.5
 
-    def __init__(self, data, obs, ownership_path=None):
+    def __init__(self, data, obs, ownership_path=None, adapters=None):
         self.data = Path(data)
         self.data.mkdir(exist_ok=True, parents=True)
         self.obs = obs
         self.ownership_path = Path(ownership_path) if ownership_path else None
+        self.adapters = dict(adapters) if adapters else {}
+        self.active_adapter = None
+        self.on_session_finished = None
         self.auto = True
         self.meta = None
         self.file = None
@@ -36,6 +42,14 @@ class Recorder:
         self.error = None
         self.last_saved = None
         self.revision = 0
+
+    def _adapter(self, sim_id=None):
+        key = sim_id or SIM_FH6
+        adapter = self.adapters.get(key)
+        if adapter is None:
+            adapter = get_adapter(key)
+            self.adapters[key] = adapter
+        return adapter
 
     def _lease_path(self):
         return self.ownership_path if self.ownership_path is not None else self.data / '.obs-owned.json'
@@ -182,6 +196,7 @@ class Recorder:
 
     def status(self):
         return dict(mode=self.mode, auto=self.auto, recording=self.meta['id'] if self.meta else None,
+                    recordingSim=self.meta.get('sim', SIM_FH6) if self.meta else None,
                     sessionName=self.meta['name'] if self.meta else None, elapsed=self.t,
                     error=self.error, lastSaved=self.last_saved, revision=self.revision,
                     obs=self.obs.status())
@@ -206,7 +221,7 @@ class Recorder:
                 self.persist()
             return None
 
-    def begin(self, wall, row=None, name=None, manual=False):
+    def begin(self, wall, row=None, name=None, manual=False, sim=None):
         if self.meta:
             raise ValueError('Ya hay una sesión abierta')
         if self.obs.owned:
@@ -228,14 +243,17 @@ class Recorder:
             temporary.write_text(str(counter))
             temporary.replace(counter_path)
             name = f'Sesión libre {counter:03d}'
-        ordinal = row.get('carOrdinal', 0) if row else 0
-        meta = dict(id=uuid.uuid4().hex, name=name or car_name(ordinal), created=time.time(),
-                    offset=0, version=2, carOrdinal=ordinal, carClass=(row or {}).get('carClass'),
-                    carPI=(row or {}).get('carPI'), automatic=not manual, events=[],
+        sim_id = (row or {}).get('sim') or sim or SIM_FH6
+        adapter = self._adapter(sim_id)
+        meta = dict(id=uuid.uuid4().hex, name='', created=time.time(),
+                    offset=0, version=2, automatic=not manual, events=[],
                     syncSegments=[], syncState='none', ended=None, videoPath=None)
+        meta.update(adapter.initial_metadata(row))
+        meta['name'] = name or adapter.default_session_name(meta)
         handle = (self.data/(meta['id']+'.jsonl')).open('a', encoding='utf-8')
         try:
             self.meta = meta
+            self.active_adapter = adapter
             self.file = handle
             self.mode = 'recording'
             self.t = 0
@@ -245,6 +263,9 @@ class Recorder:
             self.paused_video = None
             self.negative_since = None
             self.error = None
+            on_begin = getattr(adapter, 'on_session_begin', None)
+            if on_begin:
+                on_begin(meta)
             anchor = self.obs_call('start')
             if self.obs.owned:
                 self._write_obs_lease()
@@ -259,6 +280,7 @@ class Recorder:
             except OSError:
                 pass
             self.meta = None
+            self.active_adapter = None
             self.file = None
             self.mode = 'armed' if self.auto else 'idle'
             self.segment = None
@@ -293,7 +315,9 @@ class Recorder:
         self.persist()
 
     def heartbeat(self, wall):
-        if self.meta and self.last is not None and wall-self.last >= self.PAUSE_AFTER:
+        adapter_pause = getattr(self.active_adapter, 'pause_after', None)
+        pause_after = self.PAUSE_AFTER if adapter_pause is None else adapter_pause
+        if self.meta and self.last is not None and wall-self.last >= pause_after:
             self.pause()
 
     def finish(self, reason='manual'):
@@ -317,6 +341,9 @@ class Recorder:
         self.meta['ended'] = time.time()
         self.meta['duration'] = self.t
         self.meta['events'].append(dict(type='end', t=self.t, reason=reason))
+        finished_meta = dict(self.meta)
+        finished_adapter = self.active_adapter
+        finished_data = self.data
         try:
             self.persist()
             self.last_saved = self.meta['id']
@@ -327,6 +354,7 @@ class Recorder:
                 except OSError:
                     pass
             self.meta = None
+            self.active_adapter = None
             self.file = None
             self.mode = 'armed' if self.auto else 'idle'
             self.segment = None
@@ -335,35 +363,65 @@ class Recorder:
             if reason == 'manual':
                 self.block_auto = True
 
+        on_finished = getattr(finished_adapter, 'on_session_finished', None)
+        if on_finished:
+            try:
+                updated = on_finished(finished_data, finished_meta)
+                if updated and updated != finished_meta:
+                    finished_meta = updated
+                    self.revision += 1
+            except Exception:
+                pass
+        if self.on_session_finished:
+            try:
+                self.on_session_finished(finished_meta)
+            except Exception:
+                pass
+
+    def on_sim_disconnect(self, sim_id, wall=None):
+        if self.meta and self.meta.get('sim', SIM_FH6) == sim_id:
+            adapter = self.active_adapter or self._adapter(sim_id)
+            self.finish(getattr(adapter, 'end_reason', 'sim-disconnected'))
+        self.block_auto = False
+
     def feed(self, row, wall):
+        sim_id = row.get('sim') or (self.meta.get('sim', SIM_FH6) if self.meta else SIM_FH6)
+        if self.meta and self.meta.get('sim', SIM_FH6) != sim_id:
+            return
+        adapter = self.active_adapter if (self.meta and self.active_adapter) else self._adapter(sim_id)
         manual = self.meta is not None and not self.meta['automatic']
-        in_event = row['active'] and (manual or row['racePosition'] > 0 or row['lapTime'] > 0)
+        in_event = adapter.is_in_event(row, manual=manual)
         if not in_event:
             self.block_auto = False
             if self.meta:
+                end_while_inactive = getattr(adapter, 'should_end_while_inactive', None)
+                if end_while_inactive:
+                    end_reason = end_while_inactive(row, self.meta)
+                    if end_reason:
+                        self.finish(end_reason)
+                        return
                 self.pause('inactive-event')
-                # Inactive packets are also sent by some pause states. Only active
-                # free-roam with both event signals cleared confirms departure.
-                if row['active']:
+                confirm_window = getattr(adapter, 'end_confirm_seconds', self.END_CONFIRM)
+                if sim_id == SIM_FH6:
+                    confirm_window = self.END_CONFIRM
+                if confirm_window is not None and adapter.should_confirm_end(row):
                     if self.negative_since is None:
                         self.negative_since = wall
-                    elif wall-self.negative_since >= self.END_CONFIRM:
-                        self.finish('returned-to-free-roam')
+                    elif wall-self.negative_since >= confirm_window:
+                        self.finish(getattr(adapter, 'end_reason', 'returned-to-free-roam'))
                 else:
                     self.negative_since = None
             return
 
         self.negative_since = None
         if self.meta and self.last_row:
-            previous = self.last_row
-            fresh_clock = row['raceTime'] < 2 and previous['raceTime'] > 5
-            different_car = row['carOrdinal'] and self.meta['carOrdinal'] and row['carOrdinal'] != self.meta['carOrdinal']
-            if fresh_clock or different_car:
+            if adapter.should_split(self.last_row, row, self.meta):
                 self.finish('new-event')
         if not self.meta:
             if not self.auto or self.block_auto:
                 return
             self.begin(wall, row)
+            adapter = self.active_adapter or adapter
 
         resumed = self.mode == 'paused'
         if self.last is not None:
@@ -376,10 +434,7 @@ class Recorder:
             anchor = self.obs_call('resume')
             if anchor:
                 self.set_segment(anchor, wall, baseline=self.paused_video)
-        if not self.meta['carOrdinal'] and row['carOrdinal']:
-            self.meta.update(carOrdinal=row['carOrdinal'], carClass=row['carClass'], carPI=row['carPI'])
-            if self.meta['automatic']:
-                self.meta['name'] = car_name(row['carOrdinal'])
+        if adapter.update_metadata(self.meta, row):
             self.persist()
         row = dict(row, t=self.t, wall=wall, breakBefore=resumed,
                    videoTime=(self.segment['videoStart'] + self.t-self.segment['tStart'])

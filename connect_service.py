@@ -7,12 +7,14 @@ from pathlib import Path
 
 from connect_config import ConnectConfig, protect_password
 from server import Runtime
+from sims.schema import SIM_FH6, SIM_IRACING
 
 
 class ConnectRuntime(Runtime):
     def __init__(self, config, obs=None):
         self.config = config
         self.forza_confirmed = False
+        self.iracing_confirmed = False
         self.udp_port = config.values['udpPort']
         self.udp_thread = None
         self.udp_stop = threading.Event()
@@ -20,13 +22,26 @@ class ConnectRuntime(Runtime):
         self.show_window = None
         self.monitor_stop = threading.Event()
         self.monitor_thread = None
-        super().__init__(config.values['dataPath'], obs, ownership_path=config.path.parent/'obs-owned.json')
+        iracing_config = dict(
+            telemetryDir=config.values.get('iracingTelemetryDir') or None,
+            replayDir=config.values.get('iracingReplayDir') or None,
+            reconcileIbt=config.values.get('reconcileIbt', True),
+        )
+        super().__init__(
+            config.values['dataPath'],
+            obs,
+            ownership_path=config.path.parent/'obs-owned.json',
+            sim_source=config.values.get('simSource', 'auto'),
+            iracing_config=iracing_config,
+        )
         self.recorder.auto = False
         self.recorder.mode = 'idle'
 
     def ready(self):
         obs = self.recorder.obs
-        return self.config.values['complete'] and not self.live['udpError'] and (self.config.values['telemetryOnly'] or (obs.enabled and obs.ws is not None))
+        sim_source = self.config.values.get('simSource', 'auto')
+        udp_ok = sim_source == SIM_IRACING or not self.live['udpError']
+        return self.config.values['complete'] and udp_ok and (self.config.values['telemetryOnly'] or (obs.enabled and obs.ws is not None))
 
     def restore(self):
         if self.config.values['complete'] and not self.config.values['telemetryOnly']:
@@ -37,7 +52,11 @@ class ConnectRuntime(Runtime):
                 self.setup_error = str(error)
         self.recorder.auto = self.ready() and self.config.values['auto']
         self.recorder.mode = 'armed' if self.recorder.auto else 'idle'
-        self.bind_udp(self.udp_port)
+        sim_source = self.config.values.get('simSource', 'auto')
+        if sim_source in ('auto', SIM_FH6):
+            self.bind_udp(self.udp_port)
+        if sim_source in ('auto', SIM_IRACING):
+            self.start_iracing()
         if self.monitor_thread is None:
             self.monitor_thread = threading.Thread(target=self.watch_obs, daemon=True)
             self.monitor_thread.start()
@@ -69,9 +88,22 @@ class ConnectRuntime(Runtime):
 
     def status(self):
         result = super().status()
+        forza_connected = bool(
+            result.get('activeSim') in (None, SIM_FH6)
+            and result['packetAge'] is not None
+            and result['packetAge'] < 3
+            and not result['udpError']
+        )
+        iracing_connected = bool(result.get('iracingConnected'))
         result['connect'] = dict(product='VertexConnect', version=1, complete=self.config.values['complete'],
                                  ready=self.ready(), forzaConfirmed=self.forza_confirmed,
-                                 forzaConnected=result['packetAge'] is not None and result['packetAge'] < 3 and not result['udpError'],
+                                 forzaConnected=forza_connected,
+                                 iracingConfirmed=self.iracing_confirmed,
+                                 iracingConnected=iracing_connected,
+                                 simConnected=forza_connected or iracing_connected,
+                                 simSource=self.config.values.get('simSource', 'auto'),
+                                 activeSim=result.get('activeSim'),
+                                 reconcileIbt=bool(self.config.values.get('reconcileIbt', True)),
                                  udpHost='127.0.0.1', udpPort=self.udp_port,
                                  obsPort=self.config.values['obsPort'], telemetryOnly=self.config.values['telemetryOnly'],
                                  dataPath=str(self.data), auto=self.config.values['auto'], error=self.setup_error)
@@ -142,6 +174,41 @@ class ConnectRuntime(Runtime):
                 if not self.status()['connect']['forzaConnected']:
                     raise ValueError('Entra a Forza y conduce hasta recibir telemetría')
                 self.forza_confirmed = True
+            elif name == 'connect/sim':
+                sim_source = body.get('simSource')
+                changes = {}
+                if sim_source is not None:
+                    if sim_source not in ('auto', SIM_FH6, SIM_IRACING):
+                        raise ValueError('Simulador inválido')
+                    self.source_manager.mode = sim_source
+                    changes['simSource'] = sim_source
+                    if sim_source in ('auto', SIM_IRACING):
+                        self.start_iracing()
+                    else:
+                        self.stop_iracing()
+                    if sim_source == SIM_IRACING:
+                        self.stop_udp()
+                        with self.live_lock:
+                            self.live['udpError'] = None
+                if 'reconcileIbt' in body:
+                    if not isinstance(body['reconcileIbt'], bool):
+                        raise ValueError('Valor inválido para reconciliación .ibt')
+                    changes['reconcileIbt'] = body['reconcileIbt']
+                    self.adapters[SIM_IRACING].reconcile_ibt = body['reconcileIbt']
+                for key, attr in (('iracingTelemetryDir', 'telemetry_dir'), ('iracingReplayDir', 'replay_dir')):
+                    if key in body:
+                        raw_dir = str(body.get(key) or '').strip()
+                        changes[key] = raw_dir
+                        if raw_dir:
+                            setattr(self.adapters[SIM_IRACING], attr, Path(raw_dir).expanduser())
+                if body.get('confirmIracing') is True:
+                    if not self.status()['connect']['iracingConnected']:
+                        raise ValueError('Abre una sesión en iRacing para recibir telemetría')
+                    self.iracing_confirmed = True
+                if changes:
+                    self.config.save(**changes)
+                r.auto = self.ready() and self.config.values['auto']
+                r.mode = 'armed' if r.auto else 'idle'
             elif name == 'connect/data':
                 path = Path(str(body.get('path', ''))).expanduser()
                 if not path.is_absolute():
@@ -156,7 +223,7 @@ class ConnectRuntime(Runtime):
                 self.preview_cache.clear()
                 self.config.save(dataPath=str(self.data))
             elif name == 'connect/obs':
-                if not self.forza_confirmed and not self.config.values['complete']:
+                if not (self.forza_confirmed or self.iracing_confirmed or self.config.values['complete']):
                     raise ValueError('Primero conecta Forza')
                 port = ConnectConfig.port(body.get('port', 4455))
                 self.config.save(obsPort=port)
@@ -181,7 +248,7 @@ class ConnectRuntime(Runtime):
                 r.auto = self.ready() and self.config.values['auto']
                 r.mode = 'armed' if r.auto else 'idle'
             elif name == 'connect/complete':
-                if not self.forza_confirmed and not self.config.values['complete']:
+                if not (self.forza_confirmed or self.iracing_confirmed or self.config.values['complete']):
                     raise ValueError('Primero confirma la conexión con Forza')
                 only = body.get('telemetryOnly') is True
                 if not only and not (r.obs.enabled and r.obs.ws is not None):

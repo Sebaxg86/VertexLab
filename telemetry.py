@@ -47,6 +47,10 @@ def analyze(rows):
         lrows = lap['rows']
         if len(lrows) < 2 or any(r['gap'] for r in lrows):
             return False
+        first_pct = lrows[0].get('lapDistPct')
+        first_surface = lrows[0].get('trackSurface')
+        if (isinstance(first_pct, (int, float)) and not isinstance(first_pct, bool) and math.isfinite(first_pct) and first_pct > 0.05) or first_surface in (1, 2):
+            return False
         if 0 < index < len(laps)-1:
             return True
         lt0 = lrows[0].get('lapTime')

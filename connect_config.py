@@ -54,7 +54,9 @@ class ConnectConfig:
         resolved_default = Path(default_data) if default_data else default_sessions_dir()
         self.values = dict(version=1, complete=False, udpPort=5301, obsPort=4455,
                            telemetryOnly=False, auto=True, obsSecret='',
-                           dataPath=str(resolved_default))
+                           dataPath=str(resolved_default),
+                           simSource='auto', iracingTelemetryDir='',
+                           iracingReplayDir='', reconcileIbt=True)
         if self.path.exists():
             saved = json.loads(self.path.read_text(encoding='utf-8'))
             if saved.get('version') != 1:

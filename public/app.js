@@ -652,7 +652,8 @@ function live(state) {
   }
   const packet = state.packet;
   if(packet?.active && Number.isFinite(packet.rpm)) {
-    if(packet.carOrdinal!==liveRpmCar){liveRpmCar=packet.carOrdinal;liveRpmPeak=0;}
+    const carKey = packet.sim && packet.sim !== 'fh6' ? `${packet.sim}:${packet.carId ?? packet.carName ?? ''}` : packet.carOrdinal;
+    if(carKey!==liveRpmCar){liveRpmCar=carKey;liveRpmPeak=0;}
     liveRpmPeak=Math.max(liveRpmPeak,packet.rpm);
   }
   if (packet && packet.timestamp !== lastLiveStamp) {

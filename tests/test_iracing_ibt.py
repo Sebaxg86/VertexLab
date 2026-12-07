@@ -1,0 +1,267 @@
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from portable import export_session, import_session
+from session_preview import second_lap_preview
+from sims.iracing_ibt import IbtFile, find_matching_ibt, parse_ibt, reconcile_session_with_ibt
+from sims.schema import SIM_IRACING, TRACK_SURFACE_IN_PIT_STALL, TRACK_SURFACE_OFF_TRACK, TRACK_SURFACE_ON_TRACK
+from telemetry import analyze
+from tests.iracing_fixtures import IracingBinaryBuilder, circular_track_lat_lon
+
+
+class IracingIbtTests(unittest.TestCase):
+    def setUp(self):
+        self.builder = IracingBinaryBuilder()
+
+    def _make_sample(self, st, lap, lap_time, pct, angle, **overrides):
+        lat, lon = circular_track_lat_lon(angle)
+        circumference = 2 * math.pi * 150.0
+        base = {
+            'SessionTime': st,
+            'SessionNum': 0,
+            'Lap': lap,
+            'LapCurrentLapTime': lap_time,
+            'LapDist': pct * circumference,
+            'LapDistPct': pct,
+            'Speed': 45.0,
+            'RPM': 7400.0,
+            'Gear': 4,
+            'Throttle': 0.85,
+            'Brake': 0.10,
+            'Clutch': 1.0,
+            'SteeringWheelAngle': math.radians(45.0),     # +left in iRacing -> negative steer in VertexLab
+            'SteeringWheelAngleMax': math.radians(540.0), # 540 deg lock-to-lock -> 270 deg half-lock
+            'Lat': lat,
+            'Lon': lon,
+            'Alt': 412.5,
+            'LatAccel': 9.80665,                          # +left in iRacing -> -1G accelX in VertexLab
+            'LongAccel': -4.903325,                       # braking -> -0.5G accelZ
+            'VertAccel': 0.2,
+            'LFtempCM': 82.0,
+            'RFtempCM': 85.0,
+            'LRtempCM': 79.0,
+            'RRtempCM': 81.0,
+            'PlayerTrackSurface': TRACK_SURFACE_ON_TRACK,
+            'PlayerCarPosition': 2,
+            'PlayerCarMyIncidentCount': 0,
+            'IsOnTrack': True,
+            'IsReplayPlaying': False,
+            'OnPitRoad': False,
+            'LFshockVel_ST': (0.1, 0.2, 0.3, 0.4, 0.5, 0.6),
+        }
+        base.update(overrides)
+        return base
+
+    def test_parses_multilap_ibt_units_signs_gps_offtrack_and_360hz_channels(self):
+        samples = []
+        t = 10.0
+        # Outlap starting in pit stall (Lap 0, partial=True)
+        for k in range(5):
+            samples.append(self._make_sample(
+                t + k * 0.1, 0, k * 0.1, 0.85 + k * 0.03, 2 * math.pi * (0.85 + k * 0.03),
+                PlayerTrackSurface=TRACK_SURFACE_IN_PIT_STALL if k < 2 else TRACK_SURFACE_ON_TRACK,
+                Gear=0 if k == 0 else (-1 if k == 1 else 2),
+                Clutch=0.25 if k == 0 else 1.0,
+            ))
+        t += 0.5
+        # Two complete flying laps (Lap 1 & Lap 2), with an off-track excursion on Lap 1
+        steps = 24
+        for lap in (1, 2):
+            for k in range(steps):
+                pct = k / steps
+                angle = 2 * math.pi * pct
+                is_off = (lap == 1 and k == 10)
+                samples.append(self._make_sample(
+                    t, lap, k * 0.5, pct, angle,
+                    PlayerTrackSurface=TRACK_SURFACE_OFF_TRACK if is_off else TRACK_SURFACE_ON_TRACK,
+                    PlayerCarMyIncidentCount=1 if (lap == 1 and k >= 10) or lap == 2 else 0,
+                ))
+                t += 0.5
+        # Final crossing sample on Lap 2 near start/finish so Lap 2 closes cleanly
+        samples.append(self._make_sample(t, 2, steps * 0.5, 0.995, 2 * math.pi * 0.995, PlayerCarMyIncidentCount=1))
+
+        blob = self.builder.build_ibt(samples)
+        parsed = parse_ibt(blob)
+        meta = parsed['meta']
+        rows = parsed['rows']
+
+        self.assertEqual(meta['sim'], SIM_IRACING)
+        self.assertEqual(meta['telemetrySource'], 'ibt')
+        self.assertEqual(meta['trackId'], 163)
+        self.assertEqual(meta['trackName'], 'Circuit de Spa-Francorchamps')
+        self.assertEqual(meta['trackConfig'], 'Grand Prix Pits')
+        self.assertEqual(meta['carId'], 169)
+        self.assertEqual(meta['carName'], 'Porsche 911 GT3 R (992)')
+        self.assertEqual(meta['carOrdinal'], 0)
+        self.assertEqual(meta['incidents'], 1)
+        self.assertEqual(len(meta['sectors']), 3)
+        self.assertEqual(len(rows), len(samples))
+
+        # Verify unit and sign conversions
+        first = rows[0]
+        self.assertIsNone(first['gear'])          # iRacing Gear 0 (Neutral) -> None
+        self.assertEqual(first['gearRaw'], 0)
+        self.assertAlmostEqual(first['clutch'], 75.0)
+        self.assertEqual(rows[1]['gear'], 0)      # iRacing Gear -1 (Reverse) -> 0 ('R')
+        self.assertEqual(rows[1]['gearRaw'], -1)
+
+        flying = rows[5]
+        self.assertAlmostEqual(flying['speed'], 162.0, places=4)  # 45 m/s * 3.6
+        self.assertAlmostEqual(flying['throttle'], 85.0, places=4)
+        self.assertAlmostEqual(flying['brake'], 10.0, places=4)
+        self.assertEqual(flying['gear'], 4)
+        # +45 deg left out of 270 deg half-lock -> -1/6 * 127 = -21.167
+        self.assertAlmostEqual(flying['steer'], -127.0 / 6.0, places=2)
+        self.assertAlmostEqual(flying['steeringWheelAngle'], math.radians(45.0), places=5)
+        self.assertAlmostEqual(flying['accelX'], -9.80665, places=4)
+        self.assertAlmostEqual(flying['accelZ'], -4.903325, places=4)
+        self.assertEqual(flying['tireTempsC'], [82.0, 85.0, 79.0, 81.0])
+        self.assertFalse(flying['offTrack'])
+        self.assertTrue(rows[5 + 10]['offTrack'])
+        self.assertEqual(rows[5 + 10]['trackSurface'], TRACK_SURFACE_OFF_TRACK)
+
+        # Verify lap analysis & closed-circuit distance from projected WGS-84 coordinates
+        laps = analyze(rows)
+        self.assertEqual(len(laps), 3)
+        self.assertTrue(laps[0]['partial'])   # Outlap from pit stall
+        self.assertFalse(laps[1]['partial'])  # Complete flying lap 1
+        self.assertFalse(laps[2]['partial'])  # Complete flying lap 2
+        expected_circumference = 2 * math.pi * 150.0
+        self.assertGreater(laps[1]['rows'][-1]['d'], expected_circumference * 0.88)
+
+        # Verify 360 Hz countAsTime channel expansion
+        ibt = IbtFile(blob)
+        self.assertEqual(ibt.high_rate_channels, ['LFshockVel_ST'])
+        high_rate = ibt.read_high_rate_channel('LFshockVel_ST')
+        self.assertEqual(len(high_rate), len(samples) * 6)
+        self.assertAlmostEqual(high_rate[1][0] - high_rate[0][0], 1.0 / 360.0, places=6)
+        self.assertAlmostEqual(high_rate[2][1], 0.3, places=5)
+
+    def test_handles_truncated_unflushed_ibt_gracefully(self):
+        samples = [self._make_sample(1.0 + i * 0.05, 1, i * 0.05, i * 0.01, i * 0.05) for i in range(10)]
+        # Declare 50 records in header, truncate 1.5 records from file end
+        truncated = self.builder.build_ibt(samples, declared_records=50, truncate_bytes=self.builder.buf_len + 7)
+        ibt = IbtFile(truncated)
+        self.assertEqual(ibt.record_count, 8)
+        rows = list(ibt.iter_canonical_rows())
+        self.assertEqual(len(rows), 8)
+
+    def test_reconcile_session_with_ibt_preserves_obs_video_sync_across_pause(self):
+        # Build .ibt with two active driving segments (SessionTime 100..102 and 130..132)
+        # separated by an inactive garage pause (102..130)
+        ibt_samples = []
+        for k in range(21):  # 100.0 .. 102.0 at 10 Hz
+            st = 100.0 + k * 0.1
+            ibt_samples.append(self._make_sample(st, 1, k * 0.1, k * 0.02, k * 0.1))
+        for k in range(1, 5):  # garage inactive
+            ibt_samples.append(self._make_sample(105.0 + k, 1, 2.0, 0.4, 2.0, IsOnTrack=False))
+        for k in range(21):  # 130.0 .. 132.0 at 10 Hz
+            st = 130.0 + k * 0.1
+            ibt_samples.append(self._make_sample(st, 1, 2.0 + k * 0.1, 0.42 + k * 0.02, 2.0 + k * 0.1))
+        ibt_bytes = self.builder.build_ibt(ibt_samples, tick_rate=10)
+
+        # Simulate live SHM capture that dropped half the ticks (every 0.2s) and paused OBS at t=2.0s
+        live_rows = []
+        for k in range(0, 21, 2):
+            t_live = round(k * 0.1, 4)
+            live_rows.append(dict(
+                sim=SIM_IRACING, active=True, t=t_live, raceTime=100.0 + t_live,
+                timestamp=int((100.0 + t_live) * 1000), lap=1, lapTime=t_live,
+                x=float(k), z=0.0, speed=150.0, breakBefore=False, videoTime=t_live,
+            ))
+        for k in range(0, 21, 2):
+            t_live = round(2.0 + k * 0.1, 4)
+            live_rows.append(dict(
+                sim=SIM_IRACING, active=True, t=t_live, raceTime=130.0 + k * 0.1,
+                timestamp=int((130.0 + k * 0.1) * 1000), lap=1, lapTime=t_live,
+                x=float(20 + k), z=0.0, speed=150.0, breakBefore=(k == 0), videoTime=5.0 + k * 0.1,
+            ))
+        live_meta = dict(
+            id='a' * 32, sim=SIM_IRACING, name='Practice · Spa · Porsche', created=1735000000.0,
+            ended=1735000040.0, duration=4.0, version=2, carOrdinal=0, carId=169, trackId=163,
+            iracingSessionId=123456, iracingSubSessionId=654321, iracingSessionNum=0,
+            telemetrySource='irsdk-shm', offset=0,
+            syncSegments=[
+                dict(tStart=0.0, tEnd=2.0, videoStart=0.0),
+                dict(tStart=2.0, tEnd=4.0, videoStart=5.0),
+            ],
+            syncState='estimated',
+        )
+
+        updated_meta, reconciled_rows = reconcile_session_with_ibt(live_meta, live_rows, ibt_bytes)
+        self.assertEqual(updated_meta['telemetrySource'], 'ibt')
+        self.assertEqual(len(reconciled_rows), 42)  # Full lossless density restored (vs 22 live rows)
+        self.assertEqual(updated_meta['trackName'], 'Circuit de Spa-Francorchamps')
+        self.assertEqual(len(updated_meta['sectors']), 3)
+        self.assertIsNotNone(updated_meta['originLatLon'])
+
+        # Segment 1 video sync preserved: t=1.0 -> videoTime=1.0
+        mid_seg1 = next(r for r in reconciled_rows if abs(r['t'] - 1.0) < 1e-4)
+        self.assertAlmostEqual(mid_seg1['videoTime'], 1.0, places=4)
+        self.assertFalse(mid_seg1['breakBefore'])
+
+        # Segment 2 resume break & OBS offset preserved: t=3.0 -> videoTime=6.0
+        seg2_start = next(r for r in reconciled_rows if r['breakBefore'])
+        self.assertAlmostEqual(seg2_start['t'], 2.0, places=4)
+        mid_seg2 = next(r for r in reconciled_rows if abs(r['t'] - 3.0) < 1e-4)
+        self.assertAlmostEqual(mid_seg2['videoTime'], 6.0, places=4)
+
+    def test_find_matching_ibt_and_vrtx_roundtrip_preserve_multisim_metadata_without_local_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tel_dir = root / 'iracing-telemetry'
+            tel_dir.mkdir()
+            samples = [self._make_sample(1.0 + i * 0.1, 1, i * 0.1, i * 0.05, i * 0.2) for i in range(12)]
+            ibt_file = tel_dir / 'porsche_spa.ibt'
+            ibt_file.write_bytes(self.builder.build_ibt(samples))
+
+            meta_query = dict(
+                sim=SIM_IRACING, created=ibt_file.stat().st_mtime - 5,
+                trackId=163, carId=169, iracingSessionId=123456, iracingSubSessionId=654321,
+            )
+            found = find_matching_ibt(tel_dir, meta_query)
+            self.assertEqual(found, ibt_file)
+
+            # Parse, save locally, preview, export .vrtx, and import on another device
+            parsed = parse_ibt(ibt_file)
+            sid = 'c' * 32
+            meta = dict(
+                parsed['meta'],
+                id=sid,
+                replays=[{'name': 'coaching.rpy', 'size': 4096, 'mtime': 1735000010.0, 'path': 'C:\\secret\\coaching.rpy'}],
+                replayPaths=['C:\\secret\\coaching.rpy'],
+            )
+            jsonl_path = root / f'{sid}.jsonl'
+            jsonl_path.write_text(''.join(json.dumps(r) + '\n' for r in parsed['rows']), encoding='utf-8')
+            preview = second_lap_preview(jsonl_path)
+            self.assertIsNotNone(preview)
+            self.assertIn('M', preview['path'])
+
+            archive = root / 'iracing-stint.vrtx'
+            export_session(meta, jsonl_path, archive, {'version': 1})
+            with zipfile.ZipFile(archive) as zf:
+                exported_meta = json.loads(zf.read('session.json'))
+            self.assertEqual(exported_meta['sim'], SIM_IRACING)
+            self.assertEqual(exported_meta['trackName'], 'Circuit de Spa-Francorchamps')
+            self.assertEqual(exported_meta['carName'], 'Porsche 911 GT3 R (992)')
+            self.assertEqual(exported_meta['telemetrySource'], 'ibt')
+            self.assertNotIn('ibtPath', exported_meta)
+            self.assertNotIn('replayPaths', exported_meta)
+            self.assertEqual(exported_meta['replays'], [{'name': 'coaching.rpy', 'size': 4096, 'mtime': 1735000010.0}])
+
+            dest = root / 'imported'
+            imported = import_session(archive, dest)
+            restored = json.loads((dest / f"{imported['id']}.json").read_text(encoding='utf-8'))
+            self.assertEqual(restored['sim'], SIM_IRACING)
+            self.assertEqual(restored['trackId'], 163)
+            self.assertEqual(restored['sectors'], meta['sectors'])
+
+
+if __name__ == '__main__':
+    unittest.main()

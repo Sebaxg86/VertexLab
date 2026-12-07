@@ -1,12 +1,19 @@
-"""Cached Windows process presence; no game memory is read."""
+"""Cached Windows process presence for supported sims; no game memory is read."""
 import os
 import time
 import threading
 import ctypes
 from ctypes import wintypes
 
+FH6_EXECUTABLES = frozenset({'forzahorizon6.exe'})
+IRACING_EXECUTABLES = frozenset({
+    'iracingsim64dx11.exe',
+    'iracingsim64.exe',
+    'iracingsim64dx11vr.exe',
+})
 
-def forza_running():
+
+def _running_process_names():
     if os.name != 'nt':
         return None
     class ProcessEntry(ctypes.Structure):
@@ -24,28 +31,61 @@ def forza_running():
     if handle == ctypes.c_void_p(-1).value:
         return None
     try:
+        names = set()
         entry = ProcessEntry()
         entry.size = ctypes.sizeof(entry)
         success = kernel.Process32FirstW(handle, ctypes.byref(entry))
         while success:
-            if entry.exe.casefold() == 'forzahorizon6.exe':
-                return True
+            names.add(entry.exe.casefold())
             success = kernel.Process32NextW(handle, ctypes.byref(entry))
-        return False
+        return names
     finally:
         kernel.CloseHandle(handle)
 
 
+def running_sims():
+    names = _running_process_names()
+    if names is None:
+        return None
+    return {
+        'fh6': bool(names & FH6_EXECUTABLES),
+        'iracing': bool(names & IRACING_EXECUTABLES),
+    }
+
+
+def forza_running():
+    sims = running_sims()
+    return None if sims is None else sims['fh6']
+
+
+def iracing_running():
+    sims = running_sims()
+    return None if sims is None else sims['iracing']
+
+
 class GamePresence:
-    def __init__(self):
+    def __init__(self, probe=None):
         self.checked = -float('inf')
         self.running = None
+        self._sims = None
+        self._probe = probe or running_sims
         self.lock = threading.Lock()
 
-    def get(self):
+    def _refresh_locked(self):
+        now = time.monotonic()
+        if now - self.checked >= 2:
+            self._sims = self._probe()
+            self.running = None if self._sims is None else any(self._sims.values())
+            self.checked = now
+
+    def sims(self):
         with self.lock:
-            now = time.monotonic()
-            if now - self.checked >= 2:
-                self.running = forza_running()
-                self.checked = now
+            self._refresh_locked()
+            return dict(self._sims) if isinstance(self._sims, dict) else None
+
+    def get(self, sim=None):
+        with self.lock:
+            self._refresh_locked()
+            if sim is not None:
+                return self._sims.get(sim) if isinstance(self._sims, dict) else None
             return self.running

@@ -11,6 +11,8 @@ from pathlib import Path
 from pathlib import PurePosixPath
 import stat
 
+from sims.schema import PORTABLE_MULTI_SIM_META_KEYS, sanitize_portable_replays
+
 FORMAT = 'VertexLab session'
 VERSION = 1
 MAX_ARCHIVE = 256 * 1024**3
@@ -78,7 +80,7 @@ def import_sessions(source, data):
         raise ValueError('No se pudo importar el ZIP: ' + str(error)) from error
 META_KEYS = {'id', 'name', 'created', 'ended', 'duration', 'offset', 'version',
              'carOrdinal', 'carClass', 'carPI', 'automatic', 'events',
-             'syncSegments', 'syncState', 'featured'}
+             'syncSegments', 'syncState', 'featured'} | set(PORTABLE_MULTI_SIM_META_KEYS)
 
 
 def json_bytes(value):
@@ -105,9 +107,18 @@ def validate_meta(meta):
         raise ValueError('Metadatos de sesión inválidos')
     if not finite(meta.get('created')) or meta.get('version', 1) not in (1, 2):
         raise ValueError('Versión o fecha de sesión inválida')
-    for key in ('offset', 'duration', 'ended', 'carOrdinal', 'carClass', 'carPI'):
+    for key in ('offset', 'duration', 'ended', 'carOrdinal', 'carClass', 'carPI',
+                'carId', 'trackId', 'trackLengthM', 'incidents',
+                'iracingSessionId', 'iracingSubSessionId', 'iracingSessionNum'):
         if meta.get(key) is not None and not finite(meta[key]):
             raise ValueError('Metadatos numéricos inválidos')
+    for key in ('sim', 'carName', 'trackName', 'trackConfig', 'sessionType', 'telemetrySource'):
+        if meta.get(key) is not None and (not isinstance(meta[key], str) or len(meta[key]) > 256):
+            raise ValueError('Metadatos de simulador inválidos')
+    if meta.get('originLatLon') is not None:
+        origin = meta['originLatLon']
+        if not isinstance(origin, list) or len(origin) != 2 or not all(finite(v) for v in origin):
+            raise ValueError('Coordenadas de origen inválidas')
     segments = meta.get('syncSegments', [])
     if not isinstance(segments, list):
         raise ValueError('Sincronización inválida')
@@ -137,6 +148,8 @@ def validate_rows(path):
 def export_session(meta, telemetry, destination, view=None):
     """Keep raw telemetry/video bytes; omit machine-specific paths and OBS settings."""
     metadata = {key: value for key, value in meta.items() if key in META_KEYS}
+    if 'replays' in metadata:
+        metadata['replays'] = sanitize_portable_replays(metadata['replays'])
     metadata.setdefault('version', 1)
     if isinstance(view, dict) and finite(view.get('offset')):
         metadata['offset'] = view['offset']
@@ -234,6 +247,8 @@ def import_session(source, data):
                 raise ValueError('Estado de análisis inválido')
             count = validate_rows(stage / 'telemetry.jsonl')
             meta = {key: value for key, value in meta.items() if key in META_KEYS}
+            if 'replays' in meta:
+                meta['replays'] = sanitize_portable_replays(meta['replays'])
             meta.update(id=sid, portableSourceId=meta.get('id'), portableView=view, imported=True, videoPath=None)
             if video_member:
                 video_path = data / (sid + Path(video_member).suffix)

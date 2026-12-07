@@ -39,3 +39,12 @@ test('LIVE asks to drive only before its first sample, and retains paused teleme
  assert.match(notice(false,paused),/Abre Forza/);
  assert.equal(notice(true,rememberSample(null,{lastDrivingPacket:sample})),null);
 });
+
+test('iRacing packets with carOrdinal 0 preserve live car name and driving sample',()=>{
+ const {rememberCar,rememberSample}=require('../public/view-ui.js');
+ const pkt={sim:'iracing',active:true,carOrdinal:0,carId:169,speed:180,rpm:7200};
+ const car=rememberCar(null,{packet:pkt,carName:'Porsche 911 GT3 R (992)'});
+ assert.equal(car.name,'Porsche 911 GT3 R (992)');
+ assert.equal(car.sim,'iracing');
+ assert.equal(rememberSample(null,{packet:pkt}),pkt);
+});

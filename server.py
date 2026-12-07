@@ -20,6 +20,9 @@ from urllib.parse import urlparse, quote, parse_qs
 from game_presence import GamePresence
 from obs_control import OBS
 from recorder import Recorder, car_name
+from sims import SourceManager, FH6Adapter, SIM_FH6, SIM_IRACING
+from sims.iracing import IracingAdapter
+from sims.iracing_shm import IracingShmSource
 from telemetry import decode, analyze
 from session_preview import second_lap_preview
 from portable import export_session, import_session, import_sessions, MAX_ARCHIVE, MAX_BATCH
@@ -40,13 +43,27 @@ class ThreadingHTTPServer(BaseHTTPServer):
 
 
 class Runtime:
-    def __init__(self, data, obs=None, ownership_path=None):
+    def __init__(self, data, obs=None, ownership_path=None, sim_source='auto', iracing_config=None):
         self.data = Path(data)
-        self.recorder = Recorder(self.data, obs or OBS(), ownership_path=ownership_path)
+        ir_cfg = dict(iracing_config or {})
+        self.adapters = {
+            SIM_FH6: FH6Adapter(car_name_fn=car_name),
+            SIM_IRACING: IracingAdapter(
+                telemetry_dir=ir_cfg.get('telemetryDir') or None,
+                replay_dir=ir_cfg.get('replayDir') or None,
+                reconcile_ibt=ir_cfg.get('reconcileIbt', True),
+            ),
+        }
+        self.recorder = Recorder(self.data, obs or OBS(), ownership_path=ownership_path, adapters=self.adapters)
+        self.recorder.on_session_finished = self._on_session_finished
+        self.source_manager = SourceManager(mode=sim_source)
+        self.iracing_source = None
         self.lock = threading.RLock()
         self.live_lock = threading.Lock()
-        self.live = dict(packet=None, packets=0, invalid=0, dropped=0, lastPacket=None, udpError=None)
+        self.live = dict(packet=None, packets=0, invalid=0, dropped=0, lastPacket=None, udpError=None, iracingError=None)
+        self.active_sim = None
         self.last_packet_monotonic = None
+        self.last_sim_packet_monotonic = {}
         self.last_known_car = None
         self.last_driving_packet = None
         self.game_presence = GamePresence()
@@ -65,18 +82,62 @@ class Runtime:
         self.cloud_account_lock = threading.RLock()
         self.cloud_account_epoch = 0
 
+    def _on_session_finished(self, meta):
+        sid = meta.get('id') if isinstance(meta, dict) else None
+        if sid:
+            self.preview_cache.pop(sid, None)
+
+    def start_iracing(self, backend=None, idle_poll=1.0, active_wait=0.02):
+        if self.iracing_source is not None and self.iracing_source.status()['running']:
+            return self.iracing_source
+        source = IracingShmSource(
+            on_row=self.ingest_row,
+            on_disconnect=lambda wall: self.ingest_disconnect(SIM_IRACING, wall),
+            on_error=self._on_iracing_error,
+            backend=backend,
+            idle_poll=idle_poll,
+            active_wait=active_wait,
+        )
+        self.iracing_source = source
+        self.source_manager.register(source)
+        source.start()
+        return source
+
+    def stop_iracing(self):
+        if self.iracing_source is not None:
+            self.iracing_source.stop()
+            self.iracing_source = None
+
+    def _on_iracing_error(self, message):
+        with self.live_lock:
+            self.live['iracingError'] = message
+
     def status(self):
         with self.lock:
             result = self.recorder.status()
+        now = time.monotonic()
         with self.live_lock:
             result.update(self.live)
+            result['activeSim'] = self.active_sim
             result['lastKnownCar'] = self.last_known_car
             result['lastDrivingPacket'] = self.last_driving_packet
-            result['packetAge'] = max(0, time.monotonic()-self.last_packet_monotonic) if self.last_packet_monotonic is not None else None
+            result['packetAge'] = max(0, now-self.last_packet_monotonic) if self.last_packet_monotonic is not None else None
+            ir_last = self.last_sim_packet_monotonic.get(SIM_IRACING)
+            ir_age = max(0, now - ir_last) if ir_last is not None else None
+        sims_running = self.game_presence.sims()
+        result['simsRunning'] = sims_running
         result['gameRunning'] = self.game_presence.get()
+        result['iracingConnected'] = bool(
+            (self.iracing_source and self.iracing_source.reader.connected)
+            or (ir_age is not None and ir_age < 3)
+        )
         result['telemetryVersion'] = 2
         if result['packet']:
-            result['carName'] = car_name(result['packet']['carOrdinal'])
+            pkt = result['packet']
+            if pkt.get('sim', SIM_FH6) == SIM_FH6:
+                result['carName'] = car_name(pkt['carOrdinal'])
+            else:
+                result['carName'] = pkt.get('carName') or 'iRacing'
         return result
 
     def session_path(self, sid):
@@ -85,8 +146,12 @@ class Runtime:
         return self.data/(sid+'.json')
 
     def _attach_preview(self, meta):
-        meta['carName'] = car_name(meta.get('carOrdinal', 0))
-        meta['brand'] = BRANDS.get(str(meta.get('carOrdinal')))
+        if meta.get('sim', SIM_FH6) == SIM_FH6:
+            meta['carName'] = car_name(meta.get('carOrdinal', 0))
+            meta['brand'] = BRANDS.get(str(meta.get('carOrdinal')))
+        else:
+            meta['carName'] = meta.get('carName') or meta.get('name') or 'iRacing'
+            meta.setdefault('brand', None)
         path = self.data/(meta['id']+'.jsonl')
         try:
             stat = path.stat()
@@ -107,8 +172,10 @@ class Runtime:
             for meta in sessions:
                 self._attach_preview(meta)
             return sessions
-        keys = ('id', 'name', 'carName', 'carOrdinal', 'carClass', 'carPI', 'created',
-                'ended', 'duration', 'version', 'featured', 'brand', 'preview')
+        keys = ('id', 'name', 'sim', 'carName', 'carOrdinal', 'carId', 'carClass', 'carPI',
+                'trackId', 'trackName', 'trackConfig', 'sessionType', 'telemetrySource',
+                'incidents', 'replays', 'created', 'ended', 'duration', 'version',
+                'featured', 'brand', 'preview')
         local_by_id = {meta['id']: meta for meta in sessions}
         by_id = {}
         for sid, meta in local_by_id.items():
@@ -344,8 +411,12 @@ class Runtime:
         meta['featured'] = bool(crow.get('featured', meta.get('featured', False)))
         if 'sync_offset' in crow:
             meta['offset'] = float(crow.get('sync_offset') or 0)
-        meta['carName'] = crow.get('car_name') or car_name(meta.get('carOrdinal', 0))
-        meta['brand'] = BRANDS.get(str(meta.get('carOrdinal')))
+        if meta.get('sim', SIM_FH6) == SIM_FH6:
+            meta['carName'] = crow.get('car_name') or car_name(meta.get('carOrdinal', 0))
+            meta['brand'] = BRANDS.get(str(meta.get('carOrdinal')))
+        else:
+            meta['carName'] = crow.get('car_name') or meta.get('carName') or meta.get('name') or 'iRacing'
+            meta.setdefault('brand', None)
         meta['availability'] = dict(local=False, cloud=True)
         meta['cloud'] = self._cloud_info(crow)
         return dict(meta=meta, laps=laps)
@@ -463,7 +534,8 @@ class Runtime:
     def execute(self, name, body):
         r = self.recorder
         if name == 'start':
-            return dict(id=r.begin(time.monotonic(), name=str(body.get('name') or '')[:120] or None, manual=True))
+            return dict(id=r.begin(time.monotonic(), name=str(body.get('name') or '')[:120] or None,
+                                   manual=True, sim=body.get('sim') or self.active_sim))
         if name == 'stop':
             r.finish()
         elif name == 'auto':
@@ -557,6 +629,11 @@ class Runtime:
                         self.recorder.feed(task[1], task[2])
                     except Exception as e:
                         self.recorder.error = 'Error de registro: '+str(e)
+                elif task[0] == 'disconnect':
+                    try:
+                        self.recorder.on_sim_disconnect(task[1], task[2])
+                    except Exception as e:
+                        self.recorder.error = 'Error de registro: '+str(e)
                 else:
                     _, name, body, done, result = task
                     try:
@@ -567,6 +644,49 @@ class Runtime:
                         done.set()
             self.pending.task_done()
 
+    def ingest_row(self, row, wall=None):
+        wall = time.monotonic() if wall is None else wall
+        sim_id = row.get('sim') or SIM_FH6
+        recording_meta = self.recorder.meta
+        recording_sim = recording_meta.get('sim', SIM_FH6) if recording_meta else None
+        if not self.source_manager.accepts(sim_id, active_recording_sim=recording_sim):
+            return
+        with self.live_lock:
+            if sim_id == SIM_FH6:
+                if row['carOrdinal'] > 0:
+                    self.last_known_car = dict(ordinal=row['carOrdinal'], name=car_name(row['carOrdinal']),
+                                               carClass=row['carClass'], carPI=row['carPI'],
+                                               brand=BRANDS.get(str(row['carOrdinal'])), sim=SIM_FH6)
+                if row['active'] and row['carOrdinal'] > 0:
+                    self.last_driving_packet = row
+            else:
+                if row.get('carName') or row.get('carId'):
+                    self.last_known_car = dict(ordinal=0, carId=row.get('carId'),
+                                               name=row.get('carName') or 'iRacing',
+                                               carClass=None, carPI=None, brand=None,
+                                               sim=sim_id, trackName=row.get('trackName'))
+                if row.get('active'):
+                    self.last_driving_packet = row
+            now_mono = time.monotonic()
+            self.active_sim = sim_id
+            self.live.update(packet=row, lastPacket=time.time())
+            self.last_packet_monotonic = now_mono
+            self.last_sim_packet_monotonic[sim_id] = now_mono
+            self.live['packets'] += 1
+        try:
+            self.pending.put_nowait(('packet', row, wall))
+        except queue.Full:
+            with self.live_lock:
+                self.live['dropped'] += 1
+
+    def ingest_disconnect(self, sim_id, wall=None):
+        wall = time.monotonic() if wall is None else wall
+        try:
+            self.pending.put_nowait(('disconnect', sim_id, wall))
+        except queue.Full:
+            with self.live_lock:
+                self.live['dropped'] += 1
+
     def ingest(self, raw, wall=None):
         wall = time.monotonic() if wall is None else wall
         try:
@@ -575,21 +695,7 @@ class Runtime:
             with self.live_lock:
                 self.live['invalid'] += 1
             return
-        with self.live_lock:
-            if row['carOrdinal'] > 0:
-                self.last_known_car = dict(ordinal=row['carOrdinal'], name=car_name(row['carOrdinal']),
-                                           carClass=row['carClass'], carPI=row['carPI'],
-                                           brand=BRANDS.get(str(row['carOrdinal'])))
-            if row['active'] and row['carOrdinal'] > 0:
-                self.last_driving_packet = row
-            self.live.update(packet=row, lastPacket=time.time())
-            self.last_packet_monotonic = time.monotonic()
-            self.live['packets'] += 1
-        try:
-            self.pending.put_nowait(('packet',row,wall))
-        except queue.Full:
-            with self.live_lock:
-                self.live['dropped'] += 1
+        self.ingest_row(row, wall=wall)
 
     def listen(self, host, port):
         self.sock = socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
@@ -611,6 +717,7 @@ class Runtime:
                     self.live['udpError'] = str(e)
 
     def close(self):
+        self.stop_iracing()
         self.command('stop',{})
         self.closed.set()
         if self.sock:
@@ -909,12 +1016,16 @@ if __name__ == '__main__':
     parser.add_argument('--udp-host',default='127.0.0.1')
     parser.add_argument('--udp-port',type=int,default=5301)
     parser.add_argument('--port',type=int,default=8765)
+    parser.add_argument('--sim',choices=('auto', SIM_FH6, SIM_IRACING),default='auto')
     args = parser.parse_args()
-    runtime = Runtime(ROOT/'data')
+    runtime = Runtime(ROOT/'data', sim_source=args.sim)
     http = ThreadingHTTPServer(('127.0.0.1',args.port),handler_for(runtime))
     http.daemon_threads = True
-    threading.Thread(target=runtime.listen,args=(args.udp_host,args.udp_port),daemon=True).start()
-    print(f'VertexLab: http://127.0.0.1:{args.port} | UDP {args.udp_host}:{args.udp_port}',flush=True)
+    if args.sim in ('auto', SIM_FH6):
+        threading.Thread(target=runtime.listen,args=(args.udp_host,args.udp_port),daemon=True).start()
+    if args.sim in ('auto', SIM_IRACING):
+        runtime.start_iracing()
+    print(f'VertexLab: http://127.0.0.1:{args.port} | SIM {args.sim} | UDP {args.udp_host}:{args.udp_port}',flush=True)
     try:
         http.serve_forever()
     except KeyboardInterrupt:

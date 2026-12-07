@@ -1,0 +1,376 @@
+"""Shared IRSDK binary header/variable decoders and canonical row mapper for SHM & .ibt."""
+from dataclasses import dataclass
+import math
+import struct
+
+from sims.schema import (
+    SIM_IRACING,
+    TRACK_SURFACE_OFF_TRACK,
+    is_finite_number,
+    is_valid_lat_lon,
+    normalize_iracing_gear,
+    normalize_steer_from_rad,
+)
+
+IRSDK_STATUS_CONNECTED = 1
+IRSDK_MAX_BUFS = 4
+
+# irsdk_header (112 bytes): 10 ints + pad1[2] (48B) + varBuf[4] (4 * 16B = 64B)
+IRSDK_HEADER_BASE_STRUCT = struct.Struct('<12i')
+IRSDK_VARBUF_STRUCT = struct.Struct('<4i')
+IRSDK_HEADER_SIZE = 112
+
+# irsdk_diskSubHeader (32 bytes at offset 112 inside .ibt files)
+IRSDK_DISK_SUBHEADER_OFFSET = 112
+IRSDK_DISK_SUBHEADER_STRUCT = struct.Struct('<qddii')
+IRSDK_DISK_SUBHEADER_SIZE = 32
+
+# irsdk_varHeader (144 bytes per telemetry variable)
+IRSDK_VARHEADER_STRUCT = struct.Struct('<iii?3x32s64s32s')
+IRSDK_VARHEADER_SIZE = 144
+
+# irsdk_VarType enum -> (struct format char, element size in bytes)
+VAR_TYPE_CHAR = 0
+VAR_TYPE_BOOL = 1
+VAR_TYPE_INT = 2
+VAR_TYPE_BITFIELD = 3
+VAR_TYPE_FLOAT = 4
+VAR_TYPE_DOUBLE = 5
+
+VAR_TYPE_SPECS = {
+    VAR_TYPE_CHAR: ('c', 1),
+    VAR_TYPE_BOOL: ('?', 1),
+    VAR_TYPE_INT: ('i', 4),
+    VAR_TYPE_BITFIELD: ('I', 4),
+    VAR_TYPE_FLOAT: ('f', 4),
+    VAR_TYPE_DOUBLE: ('d', 8),
+}
+
+
+def _decode_cstr(raw):
+    nul = raw.find(b'\x00')
+    if nul >= 0:
+        raw = raw[:nul]
+    return raw.decode('cp1252', errors='replace')
+
+
+@dataclass(frozen=True)
+class VarBuf:
+    tick_count: int
+    buf_offset: int
+
+
+@dataclass(frozen=True)
+class IracingHeader:
+    ver: int
+    status: int
+    tick_rate: int
+    session_info_update: int
+    session_info_len: int
+    session_info_offset: int
+    num_vars: int
+    var_header_offset: int
+    num_buf: int
+    buf_len: int
+    var_bufs: tuple
+
+    @property
+    def connected(self):
+        return bool(self.status & IRSDK_STATUS_CONNECTED)
+
+
+@dataclass(frozen=True)
+class IracingDiskSubHeader:
+    session_start_date: int
+    session_start_time: float
+    session_end_time: float
+    session_lap_count: int
+    session_record_count: int
+
+
+class VarHeader:
+    __slots__ = ('var_type', 'offset', 'count', 'count_as_time', 'name', 'desc', 'unit', '_struct', 'byte_size')
+
+    def __init__(self, var_type, offset, count, count_as_time, name, desc, unit):
+        if var_type not in VAR_TYPE_SPECS:
+            raise ValueError(f'Tipo de variable IRSDK desconocido: {var_type}')
+        if count < 1 or offset < 0:
+            raise ValueError(f'Variable IRSDK inválida: {name}')
+        fmt_char, elem_size = VAR_TYPE_SPECS[var_type]
+        self.var_type = var_type
+        self.offset = offset
+        self.count = count
+        self.count_as_time = bool(count_as_time)
+        self.name = name
+        self.desc = desc
+        self.unit = unit
+        self.byte_size = elem_size * count
+        if var_type == VAR_TYPE_CHAR and count > 1:
+            self._struct = struct.Struct(f'<{count}s')
+        else:
+            self._struct = struct.Struct(f'<{count}{fmt_char}')
+
+    def unpack(self, row_bytes):
+        if self.offset + self.byte_size > len(row_bytes):
+            return None
+        if self.var_type == VAR_TYPE_CHAR and self.count > 1:
+            return _decode_cstr(self._struct.unpack_from(row_bytes, self.offset)[0])
+        values = self._struct.unpack_from(row_bytes, self.offset)
+        if self.count == 1:
+            value = values[0]
+            return value.decode('cp1252', errors='replace') if self.var_type == VAR_TYPE_CHAR else value
+        return values
+
+
+def parse_header(buffer):
+    if len(buffer) < IRSDK_HEADER_SIZE:
+        raise ValueError(f'Cabecera IRSDK incompleta ({len(buffer)} bytes)')
+    fields = IRSDK_HEADER_BASE_STRUCT.unpack_from(buffer, 0)
+    ver, status, tick_rate, si_update, si_len, si_offset, num_vars, vh_offset, num_buf, buf_len = fields[:10]
+    buf_count = max(0, min(IRSDK_MAX_BUFS, num_buf))
+    var_bufs = []
+    for index in range(buf_count):
+        tick_count, buf_offset, _, _ = IRSDK_VARBUF_STRUCT.unpack_from(buffer, 48 + index * 16)
+        var_bufs.append(VarBuf(tick_count=tick_count, buf_offset=buf_offset))
+    return IracingHeader(
+        ver=ver,
+        status=status,
+        tick_rate=tick_rate,
+        session_info_update=si_update,
+        session_info_len=si_len,
+        session_info_offset=si_offset,
+        num_vars=num_vars,
+        var_header_offset=vh_offset,
+        num_buf=num_buf,
+        buf_len=buf_len,
+        var_bufs=tuple(var_bufs),
+    )
+
+
+def parse_disk_subheader(buffer, offset=IRSDK_DISK_SUBHEADER_OFFSET):
+    if len(buffer) < offset + IRSDK_DISK_SUBHEADER_SIZE:
+        raise ValueError('Subcabecera .ibt incompleta')
+    start_date, start_time, end_time, lap_count, record_count = IRSDK_DISK_SUBHEADER_STRUCT.unpack_from(buffer, offset)
+    return IracingDiskSubHeader(
+        session_start_date=start_date,
+        session_start_time=start_time,
+        session_end_time=end_time,
+        session_lap_count=lap_count,
+        session_record_count=record_count,
+    )
+
+
+def parse_var_headers(buffer, offset, num_vars):
+    if offset < 0 or num_vars < 0 or offset + num_vars * IRSDK_VARHEADER_SIZE > len(buffer):
+        raise ValueError('Tabla de variables IRSDK fuera de rango')
+    variables = {}
+    for index in range(num_vars):
+        pos = offset + index * IRSDK_VARHEADER_SIZE
+        var_type, var_offset, count, count_as_time, name_raw, desc_raw, unit_raw = IRSDK_VARHEADER_STRUCT.unpack_from(
+            buffer, pos
+        )
+        name = _decode_cstr(name_raw)
+        if not name or var_type not in VAR_TYPE_SPECS or count < 1 or var_offset < 0:
+            continue
+        variables[name] = VarHeader(
+            var_type=var_type,
+            offset=var_offset,
+            count=count,
+            count_as_time=count_as_time,
+            name=name,
+            desc=_decode_cstr(desc_raw),
+            unit=_decode_cstr(unit_raw),
+        )
+    return variables
+
+
+def _finite_float(value, default=None):
+    if is_finite_number(value):
+        return float(value)
+    return default
+
+
+def _clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+class IracingSampleMapper:
+    """Fast reusable mapper from raw IRSDK sample bytes to canonical VertexLab rows."""
+
+    _NAMES = (
+        'SessionTime', 'SessionNum', 'Lap', 'LapCurrentLapTime', 'LapDist', 'LapDistPct',
+        'Speed', 'RPM', 'Gear', 'Throttle', 'Brake', 'Clutch',
+        'SteeringWheelAngle', 'SteeringWheelAngleMax',
+        'Lat', 'Lon', 'Alt', 'LatAccel', 'LongAccel', 'VertAccel',
+        'LFtempCM', 'RFtempCM', 'LRtempCM', 'RRtempCM',
+        'LFtempM', 'RFtempM', 'LRtempM', 'RRtempM',
+        'PlayerTrackSurface', 'PlayerCarPosition',
+        'PlayerCarMyIncidentCount', 'PlayerCarTeamIncidentCount',
+        'IsOnTrack', 'IsOnTrackCar', 'IsReplayPlaying', 'OnPitRoad',
+    )
+
+    def __init__(self, var_headers):
+        self.vars = {name: var_headers[name] for name in self._NAMES if name in var_headers}
+
+    def _read(self, row_bytes, name):
+        header = self.vars.get(name)
+        return header.unpack(row_bytes) if header is not None else None
+
+    def _tire_temp(self, row_bytes, primary, fallback):
+        for key in (primary, fallback):
+            val = _finite_float(self._read(row_bytes, key))
+            if val is not None and -40.0 < val < 300.0 and abs(val) > 1e-6:
+                return round(val, 2)
+        return None
+
+    def map_sample(self, row_bytes, session_info, projector):
+        session_info = session_info or {}
+        session_time = _finite_float(self._read(row_bytes, 'SessionTime'), 0.0)
+        session_time = max(0.0, session_time)
+        session_num = self._read(row_bytes, 'SessionNum')
+        if isinstance(session_num, bool) or not isinstance(session_num, int):
+            session_num = 0
+
+        raw_lap = self._read(row_bytes, 'Lap')
+        lap = max(0, int(raw_lap)) if isinstance(raw_lap, int) and not isinstance(raw_lap, bool) else 0
+
+        raw_lap_time = _finite_float(self._read(row_bytes, 'LapCurrentLapTime'))
+        lap_time = max(0.0, raw_lap_time) if raw_lap_time is not None else 0.0
+
+        lap_dist = _finite_float(self._read(row_bytes, 'LapDist'))
+        lap_dist_pct = _finite_float(self._read(row_bytes, 'LapDistPct'))
+        if lap_dist_pct is not None:
+            lap_dist_pct = _clamp(lap_dist_pct, 0.0, 1.0)
+
+        lat = _finite_float(self._read(row_bytes, 'Lat'))
+        lon = _finite_float(self._read(row_bytes, 'Lon'))
+        alt = _finite_float(self._read(row_bytes, 'Alt'), 0.0)
+        if is_valid_lat_lon(lat, lon):
+            x, z = projector.project(lat, lon)
+        else:
+            lat, lon = None, None
+            x, z = 0.0, 0.0
+
+        speed_ms = _finite_float(self._read(row_bytes, 'Speed'), 0.0)
+        speed_kmh = max(0.0, speed_ms * 3.6)
+
+        rpm = _finite_float(self._read(row_bytes, 'RPM'), 0.0)
+        rpm = max(0.0, rpm)
+        engine_max_rpm = _finite_float(session_info.get('engineMaxRpm'), 0.0)
+
+        raw_gear = self._read(row_bytes, 'Gear')
+        if not isinstance(raw_gear, int) or isinstance(raw_gear, bool):
+            raw_gear = None
+        gear = normalize_iracing_gear(raw_gear)
+
+        throttle_raw = _finite_float(self._read(row_bytes, 'Throttle'), 0.0)
+        brake_raw = _finite_float(self._read(row_bytes, 'Brake'), 0.0)
+        clutch_raw = _finite_float(self._read(row_bytes, 'Clutch'))
+        throttle = _clamp(throttle_raw * 100.0, 0.0, 100.0)
+        brake = _clamp(brake_raw * 100.0, 0.0, 100.0)
+        clutch = _clamp((1.0 - clutch_raw) * 100.0, 0.0, 100.0) if clutch_raw is not None else None
+
+        steer_rad = _finite_float(self._read(row_bytes, 'SteeringWheelAngle'))
+        steer_max_rad = _finite_float(self._read(row_bytes, 'SteeringWheelAngleMax'))
+        steer = normalize_steer_from_rad(steer_rad, steer_max_rad)
+
+        # iRacing LatAccel is +left; VertexLab inertia convention uses accelX +right, accelZ +forward.
+        lat_accel = _finite_float(self._read(row_bytes, 'LatAccel'))
+        vert_accel = _finite_float(self._read(row_bytes, 'VertAccel'))
+        long_accel = _finite_float(self._read(row_bytes, 'LongAccel'))
+        accel_x = -lat_accel if lat_accel is not None else None
+        accel_y = vert_accel
+        accel_z = long_accel
+
+        tire_temps = [
+            self._tire_temp(row_bytes, 'LFtempCM', 'LFtempM'),
+            self._tire_temp(row_bytes, 'RFtempCM', 'RFtempM'),
+            self._tire_temp(row_bytes, 'LRtempCM', 'LRtempM'),
+            self._tire_temp(row_bytes, 'RRtempCM', 'RRtempM'),
+        ]
+
+        raw_surface = self._read(row_bytes, 'PlayerTrackSurface')
+        track_surface = int(raw_surface) if isinstance(raw_surface, int) and not isinstance(raw_surface, bool) else None
+        off_track = track_surface == TRACK_SURFACE_OFF_TRACK if track_surface is not None else False
+
+        raw_pos = self._read(row_bytes, 'PlayerCarPosition')
+        race_position = max(0, int(raw_pos)) if isinstance(raw_pos, int) and not isinstance(raw_pos, bool) else 0
+
+        inc_my = self._read(row_bytes, 'PlayerCarMyIncidentCount')
+        inc_team = self._read(row_bytes, 'PlayerCarTeamIncidentCount')
+        incidents = (
+            int(inc_my) if isinstance(inc_my, int) and not isinstance(inc_my, bool) and inc_my >= 0
+            else (int(inc_team) if isinstance(inc_team, int) and not isinstance(inc_team, bool) and inc_team >= 0 else None)
+        )
+
+        is_replay = bool(self._read(row_bytes, 'IsReplayPlaying') or False)
+        is_on_track_val = self._read(row_bytes, 'IsOnTrack')
+        if is_on_track_val is None:
+            is_on_track_val = self._read(row_bytes, 'IsOnTrackCar')
+        if is_on_track_val is None:
+            is_on_track_val = (track_surface is not None and track_surface >= 0)
+        active = bool(is_on_track_val) and not is_replay
+        on_pit_road = bool(self._read(row_bytes, 'OnPitRoad') or False)
+
+        sessions_map = session_info.get('sessions') or {}
+        current_sub = sessions_map.get(session_num) or {}
+        session_type = current_sub.get('type') or current_sub.get('name')
+
+        distance = lap_dist if lap_dist is not None and lap_dist >= 0 else 0.0
+
+        row = {
+            'sim': SIM_IRACING,
+            'active': active,
+            'isReplay': is_replay,
+            'onPitRoad': on_pit_road,
+            'timestamp': int(round(session_time * 1000.0)),
+            'x': x,
+            'y': alt,
+            'z': z,
+            'lat': lat,
+            'lon': lon,
+            'speed': speed_kmh,
+            'distance': distance,
+            'lapDist': lap_dist,
+            'lapDistPct': lap_dist_pct,
+            'lapTime': lap_time,
+            'raceTime': session_time,
+            'lap': lap,
+            'racePosition': race_position,
+            'carOrdinal': 0,
+            'carId': session_info.get('carId'),
+            'carName': session_info.get('carName'),
+            'carClass': None,
+            'carPI': None,
+            'trackId': session_info.get('trackId'),
+            'trackName': session_info.get('trackName'),
+            'trackConfig': session_info.get('trackConfig'),
+            'trackLengthM': session_info.get('trackLengthM'),
+            'sessionNum': session_num,
+            'sessionType': session_type,
+            'iracingSessionId': session_info.get('iracingSessionId'),
+            'iracingSubSessionId': session_info.get('iracingSubSessionId'),
+            'sectors': session_info.get('sectors') or [],
+            'rpm': rpm,
+            'engineMaxRpm': engine_max_rpm,
+            'gear': gear,
+            'gearRaw': raw_gear,
+            'steer': steer,
+            'steeringWheelAngle': steer_rad,
+            'steeringWheelAngleMax': steer_max_rad,
+            'accelX': accel_x,
+            'accelY': accel_y,
+            'accelZ': accel_z,
+            'tireTempsC': tire_temps,
+            'tireSlipCombined': [None, None, None, None],
+            'tireSlipRatio': [None, None, None, None],
+            'suspension': [None, None, None, None],
+            'throttle': throttle,
+            'brake': brake,
+            'clutch': clutch,
+            'trackSurface': track_surface,
+            'offTrack': off_track,
+            'incidents': incidents,
+            'originLatLon': projector.origin,
+        }
+        return row
