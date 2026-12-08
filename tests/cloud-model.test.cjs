@@ -111,3 +111,51 @@ test('Drive playback reuses aligned blocks across seeks and leaves tiny browser 
  assert.deepEqual(crossing.ahead,[]);
  assert.deepEqual(Cloud.playbackBlocks(0,1,9*mib),{blocks:[{start:0,end:1}],ahead:[]});
 });
+
+test('cloudRowToLibraryItem preserves iRacing multi-sim fields while defaulting legacy Forza rows to fh6',()=>{
+ const irRow={
+  id:ID_A,
+  sim:'iracing',
+  name:'Offline Testing · Charlotte Motor Speedway · BMW M2 Racing (G87)',
+  car_ordinal:0,
+  car_id:216,
+  car_name:'BMW M2 Racing (G87)',
+  brand:'BMW M',
+  track_id:554,
+  track_name:'Charlotte Motor Speedway',
+  track_config:'2025 Roval',
+  session_type:'Offline Testing',
+  telemetry_source:'ibt',
+  incidents:1,
+  created_epoch:500,
+  drive_folder_id:'folder_aaaaaa',
+  drive_meta_file_id:'meta_aaaaaaaa',
+  drive_telemetry_file_id:'tel_aaaaaaaaa'
+ };
+ const legacyFh6={
+  id:ID_B,
+  name:'Horizon Sprint',
+  car_ordinal:1009,
+  car_name:'2022 Toyota GR86',
+  created_epoch:400,
+  drive_folder_id:'folder_bbbbbb',
+  drive_meta_file_id:'meta_bbbbbbbb',
+  drive_telemetry_file_id:'tel_bbbbbbbbb'
+ };
+ const irItem=Cloud.cloudRowToLibraryItem(irRow);
+ const fhItem=Cloud.cloudRowToLibraryItem(legacyFh6);
+ assert.equal(irItem.sim,'iracing');
+ assert.equal(irItem.carName,'BMW M2 Racing (G87)');
+ assert.equal(irItem.trackName,'Charlotte Motor Speedway');
+ assert.equal(irItem.trackConfig,'2025 Roval');
+ assert.equal(irItem.sessionType,'Offline Testing');
+ assert.equal(irItem.incidents,1);
+ assert.equal(fhItem.sim,'fh6');
+
+ const merged=Cloud.mergeLibrary([],[irItem,fhItem]);
+ const pageIr=Home.page(merged,0,12,'iracing');
+ assert.deepEqual(pageIr.availableSims,['iracing','fh6']);
+ assert.deepEqual(pageIr.items.map(i=>i.id),[ID_A]);
+ const pageFh=Home.page(merged,0,12,'fh6');
+ assert.deepEqual(pageFh.items.map(i=>i.id),[ID_B]);
+});

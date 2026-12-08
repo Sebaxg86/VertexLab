@@ -236,20 +236,33 @@ class Runtime:
                 by_id[sid]['featured'] = bool(by_id[sid].get('featured') or crow.get('featured'))
                 by_id[sid]['cloud'] = cloud_info
             else:
+                csim = crow.get('sim') or SIM_FH6
+                ccar_name = (
+                    crow.get('car_name') or car_name(crow.get('car_ordinal', 0))
+                    if csim == SIM_FH6
+                    else (crow.get('car_name') or crow.get('name') or 'iRacing')
+                )
                 by_id[sid] = dict(
                     id=sid,
-                    name=crow.get('name') or crow.get('car_name') or 'Sesión',
-                    sim=crow.get('sim') or SIM_FH6,
-                    carName=crow.get('car_name') or car_name(crow.get('car_ordinal', 0)),
+                    name=crow.get('name') or ccar_name or 'Sesión',
+                    sim=csim,
+                    carName=ccar_name,
                     carOrdinal=crow.get('car_ordinal', 0),
+                    carId=crow.get('car_id'),
                     carClass=crow.get('car_class'),
                     carPI=crow.get('car_pi'),
+                    trackId=crow.get('track_id'),
+                    trackName=crow.get('track_name'),
+                    trackConfig=crow.get('track_config'),
+                    sessionType=crow.get('session_type'),
+                    telemetrySource=crow.get('telemetry_source'),
+                    incidents=crow.get('incidents'),
                     created=crow.get('created_epoch', 0),
                     ended=crow.get('ended_epoch'),
                     duration=crow.get('duration'),
                     version=crow.get('version', 2),
                     featured=bool(crow.get('featured')),
-                    brand=resolve_brand(crow.get('car_ordinal', 0), crow.get('car_name')),
+                    brand=resolve_brand(crow.get('car_ordinal', 0), ccar_name),
                     preview=crow.get('preview'),
                     availability=dict(local=False, cloud=True),
                     cloud=cloud_info,
@@ -355,7 +368,7 @@ class Runtime:
                     with self.cloud_jobs_lock:
                         self.cloud_jobs[sid].update(phase=phase, percent=max(0, min(99, int(percent))))
                 try:
-                    row = cloud.sync_session(data_dir, sid, car_name_fn=car_name, brands=BRANDS, progress=on_progress)
+                    row = cloud.sync_session(data_dir, sid, car_name_fn=car_name, brands=BRANDS, brand_resolver=resolve_brand, progress=on_progress)
                     with self.cloud_account_lock:
                         if epoch == self.cloud_account_epoch:
                             self.cloud_sessions_cache[sid] = row

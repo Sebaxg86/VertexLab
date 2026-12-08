@@ -324,6 +324,84 @@ class DesktopCloudStreamingTests(unittest.TestCase):
                 runtime.close()
                 httpd.server_close()
 
+    def test_iracing_cloud_sync_preserves_sim_car_track_brand_and_sanitizes_replays(self):
+        from server import BRANDS, Runtime, car_name, resolve_brand
+
+        transport = FakeCloudTransport()
+        service = CloudSyncService('https://demo.supabase.co', 'anon-key', http=transport)
+        service.set_session('user-jwt', {'id': 'user-123', 'email': 'driver@example.com'}, dict(transport.profile))
+
+        sid = 'fedcba9876543210fedcba9876543210'
+        with tempfile.TemporaryDirectory() as src_dir, tempfile.TemporaryDirectory() as dst_dir:
+            src = Path(src_dir)
+            meta = {
+                'id': sid,
+                'sim': 'iracing',
+                'name': 'Offline Testing · Charlotte Motor Speedway · BMW M2 Racing (G87)',
+                'created': 1700001000.0,
+                'ended': 1700001180.0,
+                'duration': 180.0,
+                'offset': 0.0,
+                'version': 2,
+                'carOrdinal': 0,
+                'carId': 216,
+                'carName': 'BMW M2 Racing (G87)',
+                'trackId': 554,
+                'trackName': 'Charlotte Motor Speedway',
+                'trackConfig': '2025 Roval',
+                'sessionType': 'Offline Testing',
+                'telemetrySource': 'ibt',
+                'incidents': 2,
+                'automatic': True,
+                'featured': False,
+                'syncSegments': [{'tStart': 0.0, 'tEnd': 10.0, 'videoStart': 0.0}],
+                'replays': [{'name': 'charlotte.rpy', 'path': 'C:\\Users\\driver\\Documents\\iRacing\\replay\\charlotte.rpy', 'size': 4096}],
+                'ibtPath': 'C:\\Users\\driver\\Documents\\iRacing\\telemetry\\secret.ibt',
+                'videoPath': None,
+            }
+            rows = [
+                {'t': 0.0, 'timestamp': 1000, 'lap': 0, 'x': 0.0, 'z': 0.0, 'speed': 20.0, 'sim': 'iracing', 'absActive': False},
+                {'t': 1.0, 'timestamp': 2000, 'lap': 0, 'x': 25.0, 'z': 8.0, 'speed': 35.0, 'sim': 'iracing', 'absActive': True},
+            ]
+            (src / f'{sid}.json').write_text(json.dumps(meta), encoding='utf-8')
+            (src / f'{sid}.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+
+            row = service.sync_session(
+                src_dir, sid, car_name_fn=car_name, brands=BRANDS, brand_resolver=resolve_brand,
+            )
+            self.assertEqual(row['sim'], 'iracing')
+            self.assertEqual(row['car_name'], 'BMW M2 Racing (G87)')
+            self.assertEqual(row['car_id'], 216)
+            self.assertEqual(row['brand'], 'BMW M')
+            self.assertEqual(row['track_id'], 554)
+            self.assertEqual(row['track_name'], 'Charlotte Motor Speedway')
+            self.assertEqual(row['track_config'], '2025 Roval')
+            self.assertEqual(row['session_type'], 'Offline Testing')
+            self.assertEqual(row['telemetry_source'], 'ibt')
+            self.assertEqual(row['incidents'], 2)
+
+            # Uploaded Drive meta.json must sanitize local replay paths and omit ibtPath
+            uploaded_meta = json.loads(transport.files[row['drive_meta_file_id']]['bytes'].decode('utf-8'))
+            self.assertNotIn('ibtPath', uploaded_meta)
+            self.assertEqual(uploaded_meta['replays'], [{'name': 'charlotte.rpy', 'size': 4096}])
+
+            # Second device library lists cloud-only iRacing session with full structured metadata + brand emblem
+            runtime = Runtime(dst_dir)
+            try:
+                runtime.cloud_sessions_cache[sid] = row
+                lib = runtime.sessions(offset=0, limit=12, sim='iracing')
+                self.assertEqual(lib['availableSims'], ['iracing'])
+                self.assertEqual(len(lib['items']), 1)
+                item = lib['items'][0]
+                self.assertEqual(item['sim'], 'iracing')
+                self.assertEqual(item['carName'], 'BMW M2 Racing (G87)')
+                self.assertEqual(item['trackName'], 'Charlotte Motor Speedway')
+                self.assertEqual(item['trackConfig'], '2025 Roval')
+                self.assertEqual(item['sessionType'], 'Offline Testing')
+                self.assertEqual(item['brand']['logo'], 'brand-bmw-m.png')
+            finally:
+                runtime.close()
+
 
 if __name__ == '__main__':
     unittest.main()

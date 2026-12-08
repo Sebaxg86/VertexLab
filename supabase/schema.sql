@@ -158,12 +158,20 @@ grant execute on function public.delete_drive_token(uuid) to service_role;
 create table if not exists public.cloud_sessions (
   user_id uuid not null references auth.users(id) on delete cascade,
   id text not null check (id ~ '^[0-9a-f]{32}$'),
+  sim text not null default 'fh6' check (sim in ('fh6', 'iracing')),
   name text not null check (char_length(name) <= 256),
   car_ordinal integer not null default 0,
+  car_id integer,
   car_name text,
   car_class integer,
   car_pi integer,
   brand text,
+  track_id integer,
+  track_name text,
+  track_config text,
+  session_type text,
+  telemetry_source text,
+  incidents integer,
   created_epoch double precision not null,
   ended_epoch double precision,
   duration double precision,
@@ -187,6 +195,9 @@ create table if not exists public.cloud_sessions (
 
 create index if not exists idx_cloud_sessions_library
   on public.cloud_sessions (user_id, created_epoch desc, id asc);
+
+create index if not exists idx_cloud_sessions_sim
+  on public.cloud_sessions (user_id, sim, created_epoch desc, id asc);
 
 drop trigger if exists trg_cloud_sessions_updated_at on public.cloud_sessions;
 create trigger trg_cloud_sessions_updated_at

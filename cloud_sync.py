@@ -13,6 +13,7 @@ from pathlib import Path
 
 from portable import META_KEYS, VIDEO_TYPES, validate_meta, validate_rows
 from session_preview import second_lap_preview
+from sims.schema import SIM_FH6, sanitize_portable_replays
 
 DRIVE_API = 'https://www.googleapis.com/drive/v3'
 DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3'
@@ -480,7 +481,7 @@ class CloudSyncService:
         )
         return _json_or_error(status, body, 'No se pudieron cargar las sesiones en la nube')
 
-    def sync_session(self, data_dir, sid, car_name_fn=None, brands=None, progress=None):
+    def sync_session(self, data_dir, sid, car_name_fn=None, brands=None, brand_resolver=None, progress=None):
         """Upload a local session by components (meta.json + telemetry.jsonl.gz + original video) without duplicating files."""
         if not HEX32_RE.match(sid or ''):
             raise CloudError('ID de sesión inválido')
@@ -492,6 +493,8 @@ class CloudSyncService:
 
         meta = json.loads(meta_path.read_text(encoding='utf-8'))
         portable_meta = {k: v for k, v in meta.items() if k in META_KEYS}
+        if 'replays' in portable_meta:
+            portable_meta['replays'] = sanitize_portable_replays(portable_meta['replays'])
         portable_meta.setdefault('version', 1)
         validate_meta(portable_meta)
         if portable_meta['version'] == 2 and not meta.get('ended'):
@@ -542,18 +545,34 @@ class CloudSyncService:
                 progress('Registrando sesión en la nube', 98)
 
             preview = second_lap_preview(telemetry_path, manual=meta.get('automatic') is False)
+            sim_id = portable_meta.get('sim') or SIM_FH6
             ordinal = int(meta.get('carOrdinal') or 0)
-            brand_entry = (brands or {}).get(str(ordinal))
+            if sim_id == SIM_FH6:
+                resolved_car_name = car_name_fn(ordinal) if car_name_fn else meta.get('carName')
+            else:
+                resolved_car_name = portable_meta.get('carName') or meta.get('carName') or portable_meta.get('name')
+            if brand_resolver:
+                brand_entry = brand_resolver(ordinal, resolved_car_name)
+            else:
+                brand_entry = (brands or {}).get(str(ordinal))
             brand_name = brand_entry.get('name') if isinstance(brand_entry, dict) else brand_entry
             row = {
                 'user_id': self.user['id'],
                 'id': sid,
+                'sim': sim_id,
                 'name': portable_meta['name'],
                 'car_ordinal': ordinal,
-                'car_name': car_name_fn(ordinal) if car_name_fn else meta.get('carName'),
+                'car_id': portable_meta.get('carId'),
+                'car_name': resolved_car_name,
                 'car_class': portable_meta.get('carClass'),
                 'car_pi': portable_meta.get('carPI'),
                 'brand': brand_name,
+                'track_id': portable_meta.get('trackId'),
+                'track_name': portable_meta.get('trackName'),
+                'track_config': portable_meta.get('trackConfig'),
+                'session_type': portable_meta.get('sessionType'),
+                'telemetry_source': portable_meta.get('telemetrySource'),
+                'incidents': portable_meta.get('incidents'),
                 'created_epoch': portable_meta['created'],
                 'ended_epoch': portable_meta.get('ended'),
                 'duration': portable_meta.get('duration'),

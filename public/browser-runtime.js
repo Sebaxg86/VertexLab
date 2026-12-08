@@ -157,9 +157,10 @@
       let cars={},brands={};
       if(typeof fetch==='function'){try{[cars,brands]=await catalogs();}catch{}}
       const enrich=item=>{
-        const key=String(item.carOrdinal??''),info=cars[key];
+        const key=String(item.carOrdinal??''),info=item.sim==='iracing'?null:cars[key];
         const carName=typeof info==='string'?info:info?.name||item.carName||item.name;
-        const brand=brands[key]||(item.brand&&typeof item.brand==='object'?item.brand:null)||VertexHomeModel.resolveBrandByName(carName,brands);
+        const resolvedBrand=(item.brand&&typeof item.brand==='object'&&item.brand.logo)?item.brand:null;
+        const brand=(item.sim==='iracing'?null:brands[key])||resolvedBrand||VertexHomeModel.resolveBrandByName(carName,brands);
         return {...item,carName,brand};
       };
       const catalog=new Map([...saved].map(([id,item])=>[id,enrich({...item.meta,preview:item.preview,availability:{local:true,cloud:false}})]));
@@ -193,8 +194,10 @@
         const meta=VertexBrowserCore.metadata(JSON.parse(parts.metaText));
         Object.assign(meta,record.meta,{id,videoPath:parts.videoFile?'archivo local':null});
         const [cars,brands]=await catalogs();
-        const info=cars[String(meta.carOrdinal)],carName=typeof info==='string'?info:info?.name||meta.carName||meta.name;
-        meta.carName=carName;meta.brand=brands[String(meta.carOrdinal)]||meta.brand||VertexHomeModel.resolveBrandByName(carName,brands);
+        const isIr=meta.sim==='iracing';
+        const info=isIr?null:cars[String(meta.carOrdinal)],carName=typeof info==='string'?info:info?.name||meta.carName||meta.name;
+        const objBrand=(meta.brand&&typeof meta.brand==='object'&&meta.brand.logo)?meta.brand:null;
+        meta.carName=carName;meta.brand=(isIr?null:brands[String(meta.carOrdinal)])||objBrand||VertexHomeModel.resolveBrandByName(carName,brands);
         const builder=new VertexBrowserCore.LapBuilder();
         for(const line of parts.telemetryText.split('\n')){if(line.trim())builder.push(JSON.parse(line));}
         const laps=builder.finish();
@@ -212,8 +215,10 @@
         if(cloudItem){
           const opened=await VertexCloud.openCloudSession(cloudItem,progress=>{const el=document.querySelector('.session-loading-card>span');if(el)el.textContent=progress.phase+' · '+progress.percent+'%';});
           const [cars,brands]=await catalogs();
-          const info=cars[String(opened.meta.carOrdinal)],carName=typeof info==='string'?info:info?.name||opened.meta.carName||opened.meta.name;
-          opened.meta.carName=carName;opened.meta.brand=brands[String(opened.meta.carOrdinal)]||opened.meta.brand||VertexHomeModel.resolveBrandByName(carName,brands);
+          const isIr=opened.meta.sim==='iracing';
+          const info=isIr?null:cars[String(opened.meta.carOrdinal)],carName=typeof info==='string'?info:info?.name||opened.meta.carName||opened.meta.name;
+          const objBrand=(opened.meta.brand&&typeof opened.meta.brand==='object'&&opened.meta.brand.logo)?opened.meta.brand:null;
+          opened.meta.carName=carName;opened.meta.brand=(isIr?null:brands[String(opened.meta.carOrdinal)])||objBrand||VertexHomeModel.resolveBrandByName(carName,brands);
           sessions.set(id,{meta:opened.meta,laps:opened.laps,file:null,video:null,cloudVideo:opened.cloudVideo,url:null,preview:cloudItem.preview});
         }
       }
