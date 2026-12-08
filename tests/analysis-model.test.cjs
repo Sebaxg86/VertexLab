@@ -88,3 +88,19 @@ test('lap origin uses the recorded game lap clock and never invents missing open
  assert.ok(Math.abs(comparisonSeries([lap])[0].rows[0].elapsed-.043)<1e-9);
  assert.equal(sampleAtTime(lap.rows,NaN),null);
 });
+
+test('officialTime overrides sampled lapTime for iRacing millisecond accuracy and preserves outlap tag',()=>{
+ const {lapTimeValue,fastestLapIds,lapSummary}=require('../public/analysis-model.js');
+ const laps=[
+  {id:0,number:0,partial:true,outlap:true,officialTime:182.080,rows:[{t:0,lapTime:0},{t:188,lapTime:182.094}]},
+  {id:1,number:1,partial:false,officialTime:175.885,rows:[{t:188,lapTime:0},{t:363.9,lapTime:175.894}]}
+ ];
+ assert.equal(lapTimeValue(laps[0]),182.080);
+ assert.equal(lapTimeValue(laps[1]),175.885);
+ assert.deepEqual(fastestLapIds(laps),[1]);
+ const summary=lapSummary(laps);
+ assert.equal(summary[0].outlap,true);
+ assert.equal(summary[0].time,182.080);
+ assert.equal(summary[1].best,true);
+ assert.equal(summary[1].time,175.885);
+});

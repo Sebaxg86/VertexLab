@@ -228,10 +228,13 @@ class IracingSampleMapper:
     """Fast reusable mapper from raw IRSDK sample bytes to canonical VertexLab rows."""
 
     _NAMES = (
-        'SessionTime', 'SessionNum', 'Lap', 'LapCurrentLapTime', 'LapDist', 'LapDistPct',
-        'Speed', 'RPM', 'Gear', 'Throttle', 'Brake', 'Clutch',
+        'SessionTime', 'SessionNum', 'Lap', 'LapCompleted',
+        'LapCurrentLapTime', 'LapLastLapTime', 'LapBestLapTime', 'LapDist', 'LapDistPct',
+        'Speed', 'VelocityX', 'VelocityY', 'YawRate', 'RPM', 'Gear', 'Throttle', 'Brake', 'Clutch',
         'SteeringWheelAngle', 'SteeringWheelAngleMax',
         'Lat', 'Lon', 'Alt', 'LatAccel', 'LongAccel', 'VertAccel',
+        'LFspeed', 'RFspeed', 'LRspeed', 'RRspeed',
+        'LFshockDefl', 'RFshockDefl', 'LRshockDefl', 'RRshockDefl',
         'LFtempCM', 'RFtempCM', 'LRtempCM', 'RRtempCM',
         'LFtempM', 'RFtempM', 'LRtempM', 'RRtempM',
         'PlayerTrackSurface', 'PlayerCarPosition',
@@ -339,12 +342,52 @@ class IracingSampleMapper:
         accel_y = vert_accel
         accel_z = long_accel
 
+        # Prefer 60 Hz dynamic surface temp (M, live in .ibt); fall back to carcass temp (CM, live in SHM).
         tire_temps = [
-            self._tire_temp(row_bytes, 'LFtempCM', 'LFtempM'),
-            self._tire_temp(row_bytes, 'RFtempCM', 'RFtempM'),
-            self._tire_temp(row_bytes, 'LRtempCM', 'LRtempM'),
-            self._tire_temp(row_bytes, 'RRtempCM', 'RRtempM'),
+            self._tire_temp(row_bytes, 'LFtempM', 'LFtempCM'),
+            self._tire_temp(row_bytes, 'RFtempM', 'RFtempCM'),
+            self._tire_temp(row_bytes, 'LRtempM', 'LRtempCM'),
+            self._tire_temp(row_bytes, 'RRtempM', 'RRtempCM'),
         ]
+
+        # Real 60 Hz per-wheel slip from LFspeed..RRspeed + body lateral slip from VelocityY/VelocityX.
+        wheel_speeds = [
+            _finite_float(self._read(row_bytes, name))
+            for name in ('LFspeed', 'RFspeed', 'LRspeed', 'RRspeed')
+        ]
+        vx = _finite_float(self._read(row_bytes, 'VelocityX'))
+        vy = _finite_float(self._read(row_bytes, 'VelocityY'))
+        v_ref = abs(vx) if vx is not None else speed_ms
+        has_wheel_speeds = all(w is not None for w in wheel_speeds) and (
+            any(abs(w) > 1e-4 for w in wheel_speeds) or v_ref < 1.5
+        )
+        if has_wheel_speeds:
+            if v_ref < 1.5 and max(abs(w) for w in wheel_speeds) < 1.5:
+                tire_slip_ratio = [0.0, 0.0, 0.0, 0.0]
+                tire_slip_combined = [0.0, 0.0, 0.0, 0.0]
+            else:
+                beta = math.atan2(vy, max(abs(vx), 2.0)) if (vx is not None and vy is not None and v_ref >= 3.0) else 0.0
+                tire_slip_ratio = []
+                tire_slip_combined = []
+                for w in wheel_speeds:
+                    denom = max(v_ref, abs(w), 2.0)
+                    sr = (w - v_ref) / denom
+                    tire_slip_ratio.append(round(sr, 4))
+                    # Normalize to VertexLab grip-limit scale (~1.0 = limit: 12% long. slip or ~8 deg slip angle).
+                    combined = math.hypot(sr / 0.12, beta / 0.14)
+                    tire_slip_combined.append(round(min(combined, 5.0), 3))
+        else:
+            tire_slip_ratio = [None, None, None, None]
+            tire_slip_combined = [None, None, None, None]
+
+        shocks = [
+            _finite_float(self._read(row_bytes, name))
+            for name in ('LFshockDefl', 'RFshockDefl', 'LRshockDefl', 'RRshockDefl')
+        ]
+        suspension = [round(s, 5) if s is not None else None for s in shocks]
+
+        raw_last_lt = _finite_float(self._read(row_bytes, 'LapLastLapTime'))
+        lap_last_time = round(raw_last_lt, 6) if (raw_last_lt is not None and raw_last_lt > 0) else None
 
         raw_surface = self._read(row_bytes, 'PlayerTrackSurface')
         track_surface = int(raw_surface) if isinstance(raw_surface, int) and not isinstance(raw_surface, bool) else None
@@ -421,9 +464,9 @@ class IracingSampleMapper:
             'accelY': accel_y,
             'accelZ': accel_z,
             'tireTempsC': tire_temps,
-            'tireSlipCombined': [None, None, None, None],
-            'tireSlipRatio': [None, None, None, None],
-            'suspension': [None, None, None, None],
+            'tireSlipCombined': tire_slip_combined,
+            'tireSlipRatio': tire_slip_ratio,
+            'suspension': suspension,
             'throttle': throttle,
             'brake': brake,
             'clutch': clutch,
@@ -432,4 +475,6 @@ class IracingSampleMapper:
             'incidents': incidents,
             'originLatLon': projector.origin,
         }
+        if lap_last_time is not None:
+            row['lapLastTime'] = lap_last_time
         return row

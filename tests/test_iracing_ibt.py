@@ -346,6 +346,40 @@ class IracingIbtTests(unittest.TestCase):
             self.assertAlmostEqual(seg2['t'], 1.0, places=4)
             self.assertAlmostEqual(seg2['videoTime'], 4.0, places=4)
 
+    def test_wheel_slip_surface_temps_and_official_last_lap_time_from_ibt(self):
+        # Build 2 laps: Lap 1 finishes around 12.00s with official LapLastLapTime=11.985 published
+        # 2 ticks into Lap 2; include real wheel speeds and surface temperatures.
+        samples = []
+        for k in range(24):
+            pct = k / 24.0
+            samples.append(self._make_sample(
+                10.0 + k * 0.5, 1, k * 0.5, pct, 2 * math.pi * pct,
+                VelocityX=40.0, VelocityY=1.2,
+                LFspeed=36.0, RFspeed=40.0, LRspeed=43.0, RRspeed=40.0,
+                LFtempM=95.5, RFtempM=98.2, LRtempM=88.0, RRtempM=90.1,
+                LFshockDefl=0.012, RFshockDefl=0.014, LRshockDefl=0.018, RRshockDefl=0.017,
+            ))
+        # Cross into Lap 2: tick 0 still has stale LapLastLapTime=0, tick 2 publishes official 11.985s!
+        samples.append(self._make_sample(22.0, 2, 12.01, 0.002, 0.01, LapLastLapTime=0.0))
+        samples.append(self._make_sample(22.1, 2, 0.10, 0.010, 0.06, LapLastLapTime=11.985))
+        samples.append(self._make_sample(22.2, 2, 0.20, 0.020, 0.12, LapLastLapTime=11.985))
+
+        parsed = parse_ibt(self.builder.build_ibt(samples))
+        rows = parsed['rows']
+        # Surface temp (M) takes priority over carcass temp (CM)
+        self.assertEqual(rows[0]['tireTempsC'], [95.5, 98.2, 88.0, 90.1])
+        # LF braking lockup (-10% slip -> negative ratio, ~0.86 combined), LR wheelspin (+7% ratio)
+        self.assertLess(rows[0]['tireSlipRatio'][0], -0.09)
+        self.assertGreater(rows[0]['tireSlipRatio'][2], 0.06)
+        self.assertGreater(rows[0]['tireSlipCombined'][0], 0.8)
+        self.assertEqual(rows[0]['suspension'], [0.012, 0.014, 0.018, 0.017])
+
+        laps = analyze(rows)
+        self.assertEqual(len(laps), 2)
+        self.assertFalse(laps[0]['partial'])
+        self.assertAlmostEqual(laps[0]['officialTime'], 11.985, places=4)
+        self.assertTrue(laps[1]['partial'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -31,21 +31,108 @@ def decode(data):
 
 def analyze(rows):
     laps = []
+    is_iracing = bool(rows) and rows[0].get('sim') == 'iracing'
     for row in rows:
-        if not laps or row['lap'] != laps[-1]['number'] or row['timestamp'] < laps[-1]['rows'][-1]['timestamp']:
-            laps.append(dict(number=row['lap'], rows=[], partial=True))
-        lap = laps[-1]
-        previous = lap['rows'][-1] if lap['rows'] else None
         row = dict(row)
+        prev_lap = laps[-1] if laps else None
+        previous = prev_lap['rows'][-1] if prev_lap and prev_lap['rows'] else None
         step = math.hypot(row['x']-previous['x'], row['z']-previous['z']) if previous else 0
         # Gaps and teleports break the polyline and do not add fictitious distance.
-        row['gap'] = bool(previous and (row.get('breakBefore') or row['t']-previous['t'] > 1 or step > 100))
-        row['d'] = (previous['d'] if previous else 0) + (step if not row['gap'] else 0)
+        is_gap = bool(previous and (row.get('breakBefore') or row['t']-previous['t'] > 1 or step > 100))
+        new_lap = (
+            not laps
+            or row['lap'] != prev_lap['number']
+            or row['timestamp'] < previous['timestamp']
+            or (is_iracing and is_gap)
+        )
+        if new_lap:
+            laps.append(dict(number=row['lap'], rows=[], partial=True))
+            previous = None
+            step = 0
+            is_gap = False
+        lap = laps[-1]
+        row['gap'] = is_gap
+        row['d'] = (previous['d'] if previous else 0) + (step if not is_gap else 0)
         lap['rows'].append(row)
+
+    if is_iracing and laps:
+        def is_pit_only(item):
+            return bool(item['rows']) and all(
+                r.get('trackSurface') in (1, 2) or r.get('onPitRoad') for r in item['rows']
+            )
+        def is_parked_pit_box(item):
+            return bool(item['rows']) and all(
+                r.get('trackSurface') == 1 for r in item['rows']
+            ) and item['rows'][-1]['d'] < 10.0
+
+        merged = []
+        idx = 0
+        while idx < len(laps):
+            cur = laps[idx]
+            if idx + 1 < len(laps) and is_pit_only(cur):
+                nxt = laps[idx + 1]
+                c_end = cur['rows'][-1]
+                n_start = nxt['rows'][0]
+                c_pct = c_end.get('lapDistPct')
+                n_pct = n_start.get('lapDistPct')
+                dt = n_start['t'] - c_end['t']
+                step = math.hypot(n_start['x'] - c_end['x'], n_start['z'] - c_end['z'])
+                if (
+                    not n_start.get('breakBefore')
+                    and 0 <= dt <= 1.0
+                    and step <= 100
+                    and isinstance(c_pct, (int, float)) and not isinstance(c_pct, bool) and c_pct >= 0.90
+                    and isinstance(n_pct, (int, float)) and not isinstance(n_pct, bool) and n_pct <= 0.05
+                ):
+                    rebuilt = []
+                    for r in cur['rows'] + nxt['rows']:
+                        r = dict(r)
+                        p = rebuilt[-1] if rebuilt else None
+                        s = math.hypot(r['x'] - p['x'], r['z'] - p['z']) if p else 0
+                        g = bool(p and (r.get('breakBefore') or r['t'] - p['t'] > 1 or s > 100))
+                        r['gap'] = g
+                        r['d'] = (p['d'] if p else 0) + (s if not g else 0)
+                        rebuilt.append(r)
+                    merged.append(dict(nxt, rows=rebuilt, outlap=True))
+                    idx += 2
+                    continue
+            merged.append(cur)
+            idx += 1
+        filtered = [item for item in merged if not is_parked_pit_box(item)]
+        laps = filtered if filtered else merged
+
+    def extract_official_time(index):
+        lrows = laps[index]['rows']
+        for r in reversed(lrows):
+            val = r.get('officialLapTime')
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0:
+                return float(val)
+        if is_iracing and index + 1 < len(laps):
+            r_end = lrows[-1]
+            nxt_rows = laps[index + 1]['rows']
+            r_next = nxt_rows[0]
+            step = math.hypot(r_next['x'] - r_end['x'], r_next['z'] - r_end['z'])
+            if not r_next.get('breakBefore') and 0 <= r_next['t'] - r_end['t'] <= 1.0 and step <= 100:
+                baseline = r_end.get('lapLastTime')
+                dur = max(r_end['t'] - lrows[0]['t'], max((r.get('lapTime') or 0 for r in lrows), default=0))
+                limit_t = r_next['t'] + 2.0
+                for cand in nxt_rows:
+                    if cand['t'] > limit_t:
+                        break
+                    val = cand.get('lapLastTime')
+                    if (
+                        isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0
+                        and (baseline is None or abs(val - baseline) > 1e-5)
+                    ):
+                        if abs(val - dur) <= 5.0:
+                            return float(val)
+                        break
+        return None
+
     def is_complete(index):
         lap = laps[index]
         lrows = lap['rows']
-        if len(lrows) < 2 or any(r['gap'] for r in lrows):
+        if len(lrows) < 2 or any(r['gap'] for r in lrows) or lap.get('outlap'):
             return False
         first_pct = lrows[0].get('lapDistPct')
         last_pct = lrows[-1].get('lapDistPct')
@@ -75,6 +162,15 @@ def analyze(rows):
             return lap_d >= 200 and max_lt >= 10 and close_dist <= 60
         return False
     for i, lap in enumerate(laps):
-        lap['id'] = i
+        official = extract_official_time(i)
+        if official is not None:
+            lap['officialTime'] = official
+        if is_iracing and lap['rows'][0].get('trackSurface') in (1, 2):
+            lap['outlap'] = True
         lap['partial'] = not is_complete(i)
+    for i, lap in enumerate(laps):
+        lap['id'] = i
+        if is_iracing:
+            lap['iracingLap'] = lap['number']
+            lap['number'] = i
     return laps

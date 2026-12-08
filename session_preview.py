@@ -1,6 +1,7 @@
 """Cached, genuine route previews: second lap, first lap, or a free session."""
 import json
 import math
+from telemetry import analyze
 
 
 def second_lap_preview(path, manual=False):
@@ -10,12 +11,20 @@ def second_lap_preview(path, manual=False):
     group = -1
     previous = None
     has_event = False
+    is_iracing = False
+    iracing_rows = []
     try:
         with path.open(encoding='utf-8') as source:
             for line in source:
                 try:
                     row = json.loads(line)
                 except json.JSONDecodeError:
+                    continue
+                if previous is None and row.get('sim') == 'iracing':
+                    is_iracing = True
+                if is_iracing:
+                    iracing_rows.append(row)
+                    previous = row
                     continue
                 if previous is None or row['lap'] != previous['lap'] or row['timestamp'] < previous['timestamp']:
                     group += 1
@@ -35,6 +44,20 @@ def second_lap_preview(path, manual=False):
                 previous = row
     except FileNotFoundError:
         return None
+    if is_iracing:
+        if not iracing_rows:
+            return None
+        analyzed = analyze(iracing_rows)
+        if not analyzed:
+            return None
+        complete = [lap for lap in analyzed if not lap['partial'] and len(lap['rows']) >= 2]
+        chosen = complete[0] if complete else max(analyzed, key=lambda l: l['rows'][-1]['d'] if l['rows'] else 0)
+        pts = [
+            (r['x'], r['z'], idx == 0 or bool(r.get('gap')))
+            for idx, r in enumerate(chosen['rows'])
+            if math.isfinite(r['x']) and math.isfinite(r['z'])
+        ]
+        return _draw(pts, source='lap', lap=chosen['number'] + 1, partial=bool(chosen['partial']), recordedLap=chosen['id'] + 1)
     if manual and not has_event:
         return _draw(whole, source='session', lap=None, partial=False)
     # Prefer the second recorded lap; fall back if it has no usable movement.

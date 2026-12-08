@@ -205,10 +205,58 @@ def _build_ibt_session_meta(ibt, rows, projector_origin=None):
     return meta
 
 
+def _attach_official_lap_times(rows):
+    """Stamp iRacing's sub-tick official LapLastLapTime onto the closing row of each completed lap."""
+    if not rows:
+        return rows
+    # Partition into contiguous lap runs (splitting on lap change or pause/teleport break).
+    runs = []
+    start = 0
+    for i in range(1, len(rows)):
+        prev, cur = rows[i - 1], rows[i]
+        step = math.hypot(cur['x'] - prev['x'], cur['z'] - prev['z'])
+        split = (
+            cur['lap'] != prev['lap']
+            or cur['timestamp'] < prev['timestamp']
+            or cur.get('breakBefore')
+            or cur['t'] - prev['t'] > 1.0
+            or step > 100.0
+        )
+        if split:
+            runs.append((start, i - 1))
+            start = i
+    runs.append((start, len(rows) - 1))
+
+    for idx in range(len(runs) - 1):
+        s0, e0 = runs[idx]
+        s1, e1 = runs[idx + 1]
+        r_end, r_next = rows[e0], rows[s1]
+        # Only cross-check continuous S/F crossings into the next lap.
+        step = math.hypot(r_next['x'] - r_end['x'], r_next['z'] - r_end['z'])
+        if r_next.get('breakBefore') or (r_next['t'] - r_end['t']) > 1.0 or step > 100.0:
+            continue
+        if r_next['lap'] != r_end['lap'] + 1:
+            continue
+        baseline_last = r_end.get('lapLastTime')
+        measured_dur = max(r_end['t'] - rows[s0]['t'], r_end.get('lapTime') or 0.0)
+        # Scan up to 2 seconds into the new lap for iRacing's published LapLastLapTime.
+        t_limit = r_next['t'] + 2.0
+        for j in range(s1, e1 + 1):
+            cand = rows[j]
+            if cand['t'] > t_limit:
+                break
+            val = cand.get('lapLastTime')
+            if is_finite_number(val) and val > 0 and (baseline_last is None or abs(val - baseline_last) > 1e-5):
+                if abs(val - measured_dur) <= 5.0:
+                    r_end['officialLapTime'] = round(float(val), 6)
+                break
+    return rows
+
+
 def parse_ibt(source, origin=None, include_inactive=False):
     """Parse an .ibt file (path or bytes) into canonical metadata, rows, and channel info."""
     ibt = IbtFile(source)
-    rows = list(ibt.iter_canonical_rows(origin=origin, include_inactive=include_inactive))
+    rows = _attach_official_lap_times(list(ibt.iter_canonical_rows(origin=origin, include_inactive=include_inactive)))
     meta = _build_ibt_session_meta(ibt, rows, projector_origin=origin)
     return {
         'meta': meta,
@@ -363,6 +411,7 @@ def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=Tr
         # Never discard valid live telemetry if the .ibt files did not overlap this stint.
         return dict(session_meta), list(live_rows)
 
+    _attach_official_lap_times(reconciled)
     updated = dict(session_meta)
     for meta_key, info_key in (
         ('carId', 'carId'),
