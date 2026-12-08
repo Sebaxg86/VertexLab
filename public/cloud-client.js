@@ -123,12 +123,21 @@
   return origin+(path.endsWith('/')?path:path+'/');
  }
 
+ function cloudNetworkError(err){
+  if(err?.isNetwork)return err;
+  const wrapped=Error('Sin conexión con el servicio en la nube de VertexLab. Tus sesiones locales siguen disponibles.');
+  wrapped.isNetwork=true;
+  return wrapped;
+ }
+
  async function sbFetch(path,options={}){
   if(!configured())throw Error('Configura tu proyecto de Supabase para usar la nube');
   const token=await ensureValidJwt();
   const headers={'apikey':config.supabaseAnonKey,'Content-Type':'application/json',...(options.headers||{})};
   if(token)headers.Authorization='Bearer '+token;
-  const response=await fetch(config.supabaseUrl+path,{...options,headers});
+  let response;
+  try{response=await fetch(config.supabaseUrl+path,{...options,headers});}
+  catch(err){throw cloudNetworkError(err);}
   const text=await response.text();
   let data={};try{data=text?JSON.parse(text):{};}catch{}
   if(!response.ok)throw Error(data.error_description||data.error||data.message||('Error de nube HTTP '+response.status));
@@ -154,11 +163,14 @@
   if(!auth?.accessToken)return null;
   if(auth.expiresAt&&Date.now()<auth.expiresAt-60000)return auth.accessToken;
   if(!auth.refreshToken)return auth.accessToken;
-  const response=await fetch(config.supabaseUrl+'/auth/v1/token?grant_type=refresh_token',{
-   method:'POST',
-   headers:{'apikey':config.supabaseAnonKey,'Content-Type':'application/json'},
-   body:JSON.stringify({refresh_token:auth.refreshToken})
-  });
+  let response;
+  try{
+   response=await fetch(config.supabaseUrl+'/auth/v1/token?grant_type=refresh_token',{
+    method:'POST',
+    headers:{'apikey':config.supabaseAnonKey,'Content-Type':'application/json'},
+    body:JSON.stringify({refresh_token:auth.refreshToken})
+   });
+  }catch(err){throw cloudNetworkError(err);}
   const data=await response.json();
   if(!response.ok||!data.access_token){saveSession(null);profile=null;cloudSessions=[];return null;}
   saveSession({
@@ -583,11 +595,14 @@
   }
 
   if(configured()&&pending?.kind==='supabase'){
-   const response=await fetch(config.supabaseUrl+'/auth/v1/token?grant_type=pkce',{
-    method:'POST',
-    headers:{'apikey':config.supabaseAnonKey,'Content-Type':'application/json'},
-    body:JSON.stringify({auth_code:code,code_verifier:pending.verifier})
-   });
+   let response;
+   try{
+    response=await fetch(config.supabaseUrl+'/auth/v1/token?grant_type=pkce',{
+     method:'POST',
+     headers:{'apikey':config.supabaseAnonKey,'Content-Type':'application/json'},
+     body:JSON.stringify({auth_code:code,code_verifier:pending.verifier})
+    });
+   }catch(err){throw cloudNetworkError(err);}
    const data=await response.json();
    if(!response.ok||!data.access_token)throw Error(data.error_description||data.msg||'No se pudo completar el inicio de sesión');
    saveSession({
@@ -915,7 +930,10 @@
 
  async function init(){
   attachServiceWorkerBridge();
+  let handlingCallback=false;
   try{
+   const params=new URLSearchParams(location.search);
+   handlingCallback=!!(params.get('code')||params.get('error')||params.get('error_description'));
    const handled=await handleCallback();
    if(!handled&&configured()&&signedIn()){
     await refreshProfile();
@@ -923,8 +941,10 @@
     await refreshCloudSessions();
    }
   }catch(error){
-   const msg=document.getElementById('message');
-   if(msg)msg.textContent=error.message;
+   if(handlingCallback||!error?.isNetwork){
+    const msg=document.getElementById('message');
+    if(msg)msg.textContent=error.message;
+   }
   }
   renderAccountHeader();
   renderProfileMenu();
