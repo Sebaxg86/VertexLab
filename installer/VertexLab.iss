@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.2.18"
+  #define AppVersion "0.3.0"
 #endif
 [Setup]
 AppId={{72CD7404-CBB3-4DCD-85CC-EE0249E045AA}
@@ -42,10 +42,10 @@ ClickNext=
 ClickFinish=
 SelectDirBrowseLabel=Pulsa Instalar para continuar, o Examinar para elegir otra carpeta.
 WelcomeLabel1=Bienvenido al instalador de VertexLab + VertexConnect
-WelcomeLabel2=Instala tu espacio de telemetría para capturar, reproducir y analizar tus sesiones de Forza.%n%nVertexConnect conecta el juego y OBS. VertexLab te permite explorar cada vuelta, su video y sus gráficas.%n%nPulsa Siguiente para elegir dónde instalarlo.
+WelcomeLabel2=Instala tu espacio de telemetría para capturar, reproducir y analizar tus sesiones de iRacing y Forza.%n%nVertexConnect conecta tu simulador y OBS. VertexLab te permite explorar cada vuelta, su video y sus gráficas.%n%nPulsa Siguiente para elegir dónde instalarlo.
 FinishedHeadingLabel=Todo listo para empezar.
 ConfirmUninstall=¿Desinstalar VertexLab y VertexConnect? Se eliminarán la aplicación, sus ajustes y la caché. Tus sesiones, videos, archivos .vrtx y copias de seguridad se conservarán.
-FinishedLabel=VertexLab y VertexConnect ya están instalados.%n%nElige cómo quieres continuar. Al iniciar VertexConnect podrás configurar Forza y OBS.
+FinishedLabel=VertexLab y VertexConnect ya están instalados.%n%nElige cómo quieres continuar. Al iniciar VertexConnect podrás configurar tu simulador y OBS.
 
 [UninstallDelete]
 Type: files; Name: "{autodesktop}\VertexLab.lnk"
