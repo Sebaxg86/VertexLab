@@ -42,12 +42,14 @@ test('FH6 classes include R and the shifted X, with compatible 999-point senders
  assert.equal(classLabel(3,613),'A');assert.equal(classLabel(99,800),null);assert.equal(classLabel(null,800),null);
 });
 
-test('iRacing sessions present structured car title, circuit+layout, localized session type, and brand resolution',()=>{
+test('iRacing sessions present structured car title, circuit+layout, sim-native session type, and brand resolution',()=>{
  const {sessionPresentation,sessionTypeLabel,resolveBrandByName,brandKey}=require('../public/home-model.js');
- assert.equal(sessionTypeLabel('Offline Testing'),'Prueba libre');
- assert.equal(sessionTypeLabel('Practice'),'Práctica');
- assert.equal(sessionTypeLabel('Qualify'),'Clasificación');
- assert.equal(sessionTypeLabel('Race'),'Carrera');
+ assert.equal(sessionTypeLabel('Offline Testing'),'Test');
+ assert.equal(sessionTypeLabel('Practice'),'Practice');
+ assert.equal(sessionTypeLabel('Open Qualify'),'Qualify');
+ assert.equal(sessionTypeLabel('Race'),'Race');
+ assert.equal(sessionTypeLabel('Warm Up'),'Warmup');
+ assert.equal(sessionTypeLabel('Time Trial'),'Time Trial');
 
  const auto=sessionPresentation({
   sim:'iracing',

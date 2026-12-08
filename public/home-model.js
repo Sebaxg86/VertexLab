@@ -51,12 +51,12 @@
   return Number.isInteger(id)?['D','C','B','A','S1','S2','R','X'][id]||null:null;
  }
  const SESSION_TYPE_LABELS={
-  'offline testing':'Prueba libre','testing':'Prueba libre','test':'Prueba libre',
-  'practice':'Práctica','open practice':'Práctica','lone practice':'Práctica',
-  'qualify':'Clasificación','open qualify':'Clasificación','lone qualify':'Clasificación',
-  'warmup':'Warm-up','warm up':'Warm-up',
-  'race':'Carrera','feature':'Carrera','heat':'Carrera',
-  'time trial':'Contrarreloj','time attack':'Contrarreloj'
+  'offline testing':'Test','testing':'Test','test':'Test',
+  'practice':'Practice','open practice':'Practice','lone practice':'Practice',
+  'qualify':'Qualify','open qualify':'Qualify','lone qualify':'Qualify',
+  'warmup':'Warmup','warm up':'Warmup',
+  'race':'Race','feature':'Feature','heat':'Heat',
+  'time trial':'Time Trial','time attack':'Time Attack'
  };
  function sessionTypeLabel(type){
   if(typeof type!=='string')return null;
