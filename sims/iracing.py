@@ -3,12 +3,13 @@ import json
 import os
 from pathlib import Path
 
-from sims.iracing_ibt import find_matching_ibt, reconcile_session_with_ibt
+from sims.iracing_ibt import find_matching_ibts, reconcile_session_with_ibts
 from sims.iracing_replay import (
     IracingReplayWatcher,
     default_iracing_replay_dir,
     default_iracing_telemetry_dir,
 )
+from sims.iracing_vars import compact_iracing_row
 from sims.schema import SIM_IRACING
 
 
@@ -146,6 +147,9 @@ class IracingAdapter:
             return ' · '.join(parts)
         return meta.get('carName') or meta.get('trackName') or 'iRacing'
 
+    def compact_row(self, row):
+        return compact_iracing_row(row)
+
     def on_session_begin(self, meta):
         sid = meta.get('id')
         if not sid:
@@ -154,7 +158,7 @@ class IracingAdapter:
         self._replay_snapshots[sid] = watcher.snapshot()
 
     def on_session_finished(self, data_dir, meta):
-        """Post-finish hook: reconcile lossless .ibt (if present) and attach new .rpy replays."""
+        """Post-finish hook: reconcile lossless .ibt files (if present) and attach new .rpy replays."""
         sid = meta.get('id')
         if not sid:
             return meta
@@ -164,23 +168,26 @@ class IracingAdapter:
         updated = dict(meta)
         changed = False
 
-        # 1. Reconcile against lossless .ibt file if available (silently fall back to SHM if absent).
+        # 1. Reconcile against 1..N lossless .ibt files if available (silently fall back to SHM if absent).
         if self.reconcile_ibt and self.telemetry_dir and jsonl_path.is_file():
             try:
-                ibt_path = find_matching_ibt(
+                live_rows = [
+                    json.loads(line)
+                    for line in jsonl_path.read_text(encoding='utf-8').splitlines()
+                    if line.strip()
+                ]
+                live_sts = [r['raceTime'] for r in live_rows if isinstance(r.get('raceTime'), (int, float))]
+                live_range = (min(live_sts), max(live_sts)) if live_sts else None
+                ibt_paths = find_matching_ibts(
                     self.telemetry_dir,
                     updated,
                     started_after=updated.get('created'),
+                    live_st_range=live_range,
                     stability_seconds=self.ibt_stability_seconds,
                     timeout=self.ibt_wait_timeout,
                 )
-                if ibt_path is not None:
-                    live_rows = [
-                        json.loads(line)
-                        for line in jsonl_path.read_text(encoding='utf-8').splitlines()
-                        if line.strip()
-                    ]
-                    reconciled_meta, reconciled_rows = reconcile_session_with_ibt(updated, live_rows, ibt_path)
+                if ibt_paths:
+                    reconciled_meta, reconciled_rows = reconcile_session_with_ibts(updated, live_rows, ibt_paths)
                     if reconciled_meta.get('telemetrySource') == 'ibt' and reconciled_rows:
                         tmp_jsonl = jsonl_path.with_suffix('.jsonl.tmp')
                         with tmp_jsonl.open('w', encoding='utf-8') as out:

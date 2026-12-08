@@ -1,14 +1,56 @@
 """Detector for iRacing .rpy replay files saved during or after a stint."""
+import ctypes
+from ctypes import wintypes
+import os
 from pathlib import Path
 import time
 
 
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ('Data1', wintypes.DWORD),
+        ('Data2', wintypes.WORD),
+        ('Data3', wintypes.WORD),
+        ('Data4', ctypes.c_ubyte * 8),
+    ]
+
+
+# FOLDERID_Documents = {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+_FOLDERID_DOCUMENTS = _GUID(
+    0xFDD39AD0, 0x238F, 0x46AF,
+    (ctypes.c_ubyte * 8)(0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7),
+)
+
+
+def windows_documents_dir():
+    """Return the active Windows My Documents folder (handles OneDrive and localized paths)."""
+    if os.name == 'nt':
+        try:
+            shell32 = ctypes.WinDLL('shell32', use_last_error=True)
+            ole32 = ctypes.WinDLL('ole32', use_last_error=True)
+            shell32.SHGetKnownFolderPath.argtypes = [
+                ctypes.POINTER(_GUID), wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_wchar_p)
+            ]
+            shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+            ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+            path_ptr = ctypes.c_wchar_p()
+            hr = shell32.SHGetKnownFolderPath(ctypes.byref(_FOLDERID_DOCUMENTS), 0, None, ctypes.byref(path_ptr))
+            if hr == 0 and path_ptr.value:
+                try:
+                    return Path(path_ptr.value)
+                finally:
+                    ole32.CoTaskMemFree(path_ptr)
+        except Exception:
+            pass
+    return Path.home() / 'Documents'
+
+
 def default_iracing_telemetry_dir():
-    return Path.home() / 'Documents' / 'iRacing' / 'telemetry'
+    return windows_documents_dir() / 'iRacing' / 'telemetry'
 
 
 def default_iracing_replay_dir():
-    return Path.home() / 'Documents' / 'iRacing' / 'replay'
+    return windows_documents_dir() / 'iRacing' / 'replay'
 
 
 class IracingReplayWatcher:

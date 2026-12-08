@@ -9,6 +9,7 @@ from sims.iracing_vars import (
     IRSDK_DISK_SUBHEADER_SIZE,
     IRSDK_HEADER_SIZE,
     IracingSampleMapper,
+    compact_iracing_row,
     parse_disk_subheader,
     parse_header,
     parse_var_headers,
@@ -228,7 +229,7 @@ def _video_time_for(meta, t):
         v_start = seg.get('videoStart')
         if not (is_finite_number(t_start) and is_finite_number(t_end) and is_finite_number(v_start)):
             continue
-        if t_start - 1e-6 <= t <= t_end + 1e-6:
+        if t_start - 0.05 <= t <= t_end + 0.05:
             best = float(v_start) + max(0.0, t - float(t_start))
     return best
 
@@ -262,81 +263,107 @@ def _extract_live_segments(live_rows):
     return compiled
 
 
-def reconcile_session_with_ibt(session_meta, live_rows, ibt_source):
-    """Upgrade a live SHM iRacing session with lossless .ibt rows while preserving OBS video sync.
+def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=True):
+    """Upgrade a live SHM iRacing session using 1..N chronological .ibt files while preserving OBS video sync.
 
-    Maps each .ibt sample's exact SessionTime onto the live pause-free timeline `t` and recomputes
-    `videoTime` from `session_meta['syncSegments']` so video alignment stays drift-free.
+    iRacing writes a new .ibt file each time the driver leaves the car (ESC/garage) and re-enters,
+    so a single stint spanning garage pauses can match multiple .ibt files. All matched files share
+    one WGS-84 tangent-plane origin and map each sample's exact SessionTime onto the live timeline `t`.
     """
-    ibt = ibt_source if isinstance(ibt_source, IbtFile) else IbtFile(ibt_source)
+    sources = list(ibt_sources or [])
+    if not sources:
+        return dict(session_meta), list(live_rows or [])
+    ibts = [src if isinstance(src, IbtFile) else IbtFile(src) for src in sources]
+    ibts.sort(key=lambda item: (item.disk_subheader.session_start_time, item.disk_subheader.session_start_date))
+
     origin = session_meta.get('originLatLon')
     projector = GeoProjector(origin=origin)
-    mapper = IracingSampleMapper(ibt.var_headers)
-
     target_session_num = session_meta.get('iracingSessionNum')
     live_segments = _extract_live_segments(live_rows or [])
 
     if not live_segments:
         # Standalone fallback: no live rows to anchor against.
-        rows = list(ibt.iter_canonical_rows(origin=origin, include_inactive=False))
+        rows = []
+        t_offset = 0.0
+        for idx, ibt in enumerate(ibts):
+            part = list(ibt.iter_canonical_rows(origin=projector.origin, include_inactive=False))
+            if not part:
+                continue
+            if projector.origin is None and part[-1].get('originLatLon') is not None:
+                projector = GeoProjector(origin=part[-1]['originLatLon'])
+            for k, row in enumerate(part):
+                row['t'] = round(t_offset + row['t'], 6)
+                if idx > 0 and k == 0:
+                    row['breakBefore'] = True
+                rows.append(compact_iracing_row(row) if compact else row)
+            t_offset = rows[-1]['t']
         updated = dict(session_meta)
-        built = _build_ibt_session_meta(ibt, rows, projector_origin=projector.origin)
+        built = _build_ibt_session_meta(ibts[-1], rows, projector_origin=projector.origin)
         for key in (
             'carId', 'carName', 'trackId', 'trackName', 'trackConfig', 'trackLengthM',
             'sessionType', 'sectors', 'incidents', 'originLatLon', 'iracingSessionId',
-            'iracingSubSessionId', 'iracingSessionNum', 'ibtPath',
+            'iracingSubSessionId', 'iracingSessionNum',
         ):
             if built.get(key) is not None:
                 updated[key] = built[key]
         updated['telemetrySource'] = 'ibt'
+        paths = [str(ibt.path.resolve()) for ibt in ibts if ibt.path is not None]
+        if paths:
+            updated['ibtPath'] = paths[0]
+            updated['ibtPaths'] = paths
         if rows:
             updated['duration'] = rows[-1]['t']
         return updated, rows
 
-    buf_len = ibt.header.buf_len
-    base = ibt.data_offset
-    view = memoryview(ibt._data)
     edge_tol = 0.25
-
     reconciled = []
     seg_idx = 0
     prev_seg_used = -1
     prev_t = -1.0
+    prev_st = -1.0
+    last_info = ibts[0].session_info
 
-    for i in range(ibt.record_count):
-        row = mapper.map_sample(view[base + i * buf_len:base + (i + 1) * buf_len], ibt.session_info, projector)
-        if not row['active']:
-            continue
-        if target_session_num is not None and row.get('sessionNum') != target_session_num:
-            continue
-        st = row['raceTime']
-        while seg_idx < len(live_segments) and st > live_segments[seg_idx]['stEnd'] + edge_tol:
-            seg_idx += 1
-        if seg_idx >= len(live_segments):
-            break
-        seg = live_segments[seg_idx]
-        if st < seg['stStart'] - edge_tol:
-            continue
+    for ibt in ibts:
+        mapper = IracingSampleMapper(ibt.var_headers)
+        buf_len = ibt.header.buf_len
+        base = ibt.data_offset
+        view = memoryview(ibt._data)
+        last_info = ibt.session_info
 
-        mapped_t = round(max(0.0, st + seg['offset']), 6)
-        # Keep monotonic timeline across adjacent segments.
-        if mapped_t < prev_t:
-            mapped_t = prev_t
-        break_before = bool(reconciled) and seg_idx != prev_seg_used
-        row['t'] = mapped_t
-        row['breakBefore'] = break_before
-        row['videoTime'] = _video_time_for(session_meta, mapped_t)
-        row['originLatLon'] = projector.origin
-        reconciled.append(row)
-        prev_t = mapped_t
-        prev_seg_used = seg_idx
+        for i in range(ibt.record_count):
+            row = mapper.map_sample(view[base + i * buf_len:base + (i + 1) * buf_len], ibt.session_info, projector)
+            if not row['active']:
+                continue
+            if target_session_num is not None and row.get('sessionNum') != target_session_num:
+                continue
+            st = row['raceTime']
+            if prev_st >= 0 and st <= prev_st + 1e-6:
+                continue
+            while seg_idx < len(live_segments) and st > live_segments[seg_idx]['stEnd'] + edge_tol:
+                seg_idx += 1
+            if seg_idx >= len(live_segments):
+                break
+            seg = live_segments[seg_idx]
+            if st < seg['stStart'] - edge_tol:
+                continue
+
+            mapped_t = round(max(0.0, st + seg['offset']), 6)
+            if mapped_t < prev_t:
+                mapped_t = prev_t
+            break_before = bool(reconciled) and seg_idx != prev_seg_used
+            row['t'] = mapped_t
+            row['breakBefore'] = break_before
+            row['videoTime'] = _video_time_for(session_meta, mapped_t)
+            reconciled.append(compact_iracing_row(row) if compact else row)
+            prev_t = mapped_t
+            prev_st = st
+            prev_seg_used = seg_idx
 
     if not reconciled:
-        # Never discard valid live telemetry if the .ibt did not overlap this stint.
+        # Never discard valid live telemetry if the .ibt files did not overlap this stint.
         return dict(session_meta), list(live_rows)
 
     updated = dict(session_meta)
-    info = ibt.session_info
     for meta_key, info_key in (
         ('carId', 'carId'),
         ('carName', 'carName'),
@@ -347,10 +374,10 @@ def reconcile_session_with_ibt(session_meta, live_rows, ibt_source):
         ('iracingSessionId', 'iracingSessionId'),
         ('iracingSubSessionId', 'iracingSubSessionId'),
     ):
-        if info.get(info_key) is not None:
-            updated[meta_key] = info[info_key]
-    if info.get('sectors'):
-        updated['sectors'] = info['sectors']
+        if last_info.get(info_key) is not None:
+            updated[meta_key] = last_info[info_key]
+    if last_info.get('sectors'):
+        updated['sectors'] = last_info['sectors']
     incidents = max((r['incidents'] for r in reconciled if isinstance(r.get('incidents'), int)), default=None)
     if incidents is not None:
         updated['incidents'] = incidents
@@ -358,9 +385,16 @@ def reconcile_session_with_ibt(session_meta, live_rows, ibt_source):
         updated['originLatLon'] = projector.origin
     updated['telemetrySource'] = 'ibt'
     updated['duration'] = reconciled[-1]['t']
-    if ibt.path is not None:
-        updated['ibtPath'] = str(ibt.path.resolve())
+    paths = [str(ibt.path.resolve()) for ibt in ibts if ibt.path is not None]
+    if paths:
+        updated['ibtPath'] = paths[0]
+        updated['ibtPaths'] = paths
     return updated, reconciled
+
+
+def reconcile_session_with_ibt(session_meta, live_rows, ibt_source, compact=True):
+    """Single-.ibt convenience wrapper over reconcile_session_with_ibts."""
+    return reconcile_session_with_ibts(session_meta, live_rows, [ibt_source], compact=compact)
 
 
 def _wait_for_stable_file(path, stability_seconds=0.3, timeout=3.0, poll=0.05):
@@ -387,26 +421,35 @@ def _wait_for_stable_file(path, stability_seconds=0.3, timeout=3.0, poll=0.05):
         time.sleep(min(poll, max(0.0, deadline - now)))
 
 
-def find_matching_ibt(telemetry_dir, session_meta, started_after=None, stability_seconds=0.0, timeout=0.0):
-    """Locate the .ibt file in telemetry_dir matching session_meta (newest matching candidate)."""
+def find_matching_ibts(
+    telemetry_dir,
+    session_meta,
+    started_after=None,
+    live_st_range=None,
+    stability_seconds=0.0,
+    timeout=0.0,
+):
+    """Locate all .ibt files in telemetry_dir matching session_meta, ordered chronologically."""
     directory = Path(telemetry_dir)
     if not directory.is_dir():
-        return None
+        return []
     candidates = sorted(directory.glob('*.ibt'), key=lambda p: p.stat().st_mtime, reverse=True)
     target_sub = session_meta.get('iracingSubSessionId')
     target_sid = session_meta.get('iracingSessionId')
     target_track = session_meta.get('trackId')
     target_car = session_meta.get('carId')
     created = session_meta.get('created')
+    ended = session_meta.get('ended')
 
-    for path in candidates[:20]:
+    matched = []
+    for path in candidates[:30]:
         try:
             stat = path.stat()
         except OSError:
             continue
         if started_after is not None and stat.st_mtime < started_after - 5.0:
             continue
-        if created is not None and stat.st_mtime < float(created) - 300.0:
+        if created is not None and stat.st_mtime < float(created) - 60.0:
             continue
         if stability_seconds > 0 and timeout > 0:
             if not _wait_for_stable_file(path, stability_seconds=stability_seconds, timeout=timeout):
@@ -417,7 +460,9 @@ def find_matching_ibt(telemetry_dir, session_meta, started_after=None, stability
             continue
         if parsed is None:
             continue
-        _, _, info = parsed
+        _, disk, info = parsed
+        if ended is not None and disk.session_start_date > 0 and disk.session_start_date > float(ended) + 60.0:
+            continue
         if target_sub and info.get('iracingSubSessionId') and info['iracingSubSessionId'] != target_sub:
             continue
         if target_sid and info.get('iracingSessionId') and info['iracingSessionId'] != target_sid:
@@ -426,5 +471,23 @@ def find_matching_ibt(telemetry_dir, session_meta, started_after=None, stability
             continue
         if target_car is not None and info.get('carId') is not None and info['carId'] != target_car:
             continue
-        return path
-    return None
+        if live_st_range is not None and disk.session_end_time >= disk.session_start_time > 0:
+            min_st, max_st = live_st_range
+            if disk.session_end_time < min_st - 5.0 or disk.session_start_time > max_st + 5.0:
+                continue
+        matched.append((disk.session_start_time, stat.st_mtime, path))
+
+    matched.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in matched]
+
+
+def find_matching_ibt(telemetry_dir, session_meta, started_after=None, stability_seconds=0.0, timeout=0.0):
+    """Locate the newest .ibt file in telemetry_dir matching session_meta."""
+    matches = find_matching_ibts(
+        telemetry_dir,
+        session_meta,
+        started_after=started_after,
+        stability_seconds=stability_seconds,
+        timeout=timeout,
+    )
+    return matches[-1] if matches else None

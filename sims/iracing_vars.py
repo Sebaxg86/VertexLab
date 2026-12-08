@@ -194,6 +194,36 @@ def _clamp(value, low, high):
     return max(low, min(high, value))
 
 
+# Static session-level keys stripped from individual .jsonl rows to keep storage compact (~70% smaller).
+_SESSION_CONSTANT_ROW_KEYS = frozenset({
+    'carId',
+    'carName',
+    'carClass',
+    'carPI',
+    'trackId',
+    'trackName',
+    'trackConfig',
+    'trackLengthM',
+    'sessionType',
+    'iracingSessionId',
+    'iracingSubSessionId',
+    'sectors',
+    'originLatLon',
+})
+
+
+def compact_iracing_row(row):
+    """Return a storage-compact copy of an iRacing row without duplicating static session metadata."""
+    out = {}
+    for key, value in row.items():
+        if key in _SESSION_CONSTANT_ROW_KEYS:
+            continue
+        if key in ('tireSlipCombined', 'tireSlipRatio', 'suspension') and isinstance(value, list) and all(v is None for v in value):
+            continue
+        out[key] = value
+    return out
+
+
 class IracingSampleMapper:
     """Fast reusable mapper from raw IRSDK sample bytes to canonical VertexLab rows."""
 
@@ -211,6 +241,12 @@ class IracingSampleMapper:
 
     def __init__(self, var_headers):
         self.vars = {name: var_headers[name] for name in self._NAMES if name in var_headers}
+        self._last_lap = None
+        self._lap_start_st = None
+
+    def reset_lap_tracker(self):
+        self._last_lap = None
+        self._lap_start_st = None
 
     def _read(self, row_bytes, name):
         header = self.vars.get(name)
@@ -223,6 +259,27 @@ class IracingSampleMapper:
                 return round(val, 2)
         return None
 
+    def _clean_lap_time(self, raw_lap_time, lap, session_time, lap_dist_pct):
+        # iRacing updates `Lap` at S/F crossing ~0.25s before resetting `LapCurrentLapTime`.
+        # When `Lap` increments near S/F, replace stale previous-lap clock values with elapsed SessionTime.
+        if self._last_lap is None or lap != self._last_lap or (
+            self._lap_start_st is not None and session_time + 1.0 < self._lap_start_st
+        ):
+            if self._last_lap is not None and lap > self._last_lap and (lap_dist_pct is None or lap_dist_pct < 0.1):
+                self._lap_start_st = session_time
+            else:
+                self._lap_start_st = None
+            self._last_lap = lap
+
+        cleaned = max(0.0, raw_lap_time) if raw_lap_time is not None else 0.0
+        if self._lap_start_st is not None:
+            elapsed = max(0.0, session_time - self._lap_start_st)
+            if cleaned > elapsed + 1.0:
+                return round(elapsed, 6)
+            # Once iRacing's own LapCurrentLapTime resets and agrees, hand back to it.
+            self._lap_start_st = None
+        return cleaned
+
     def map_sample(self, row_bytes, session_info, projector):
         session_info = session_info or {}
         session_time = _finite_float(self._read(row_bytes, 'SessionTime'), 0.0)
@@ -234,13 +291,13 @@ class IracingSampleMapper:
         raw_lap = self._read(row_bytes, 'Lap')
         lap = max(0, int(raw_lap)) if isinstance(raw_lap, int) and not isinstance(raw_lap, bool) else 0
 
-        raw_lap_time = _finite_float(self._read(row_bytes, 'LapCurrentLapTime'))
-        lap_time = max(0.0, raw_lap_time) if raw_lap_time is not None else 0.0
-
         lap_dist = _finite_float(self._read(row_bytes, 'LapDist'))
         lap_dist_pct = _finite_float(self._read(row_bytes, 'LapDistPct'))
         if lap_dist_pct is not None:
             lap_dist_pct = _clamp(lap_dist_pct, 0.0, 1.0)
+
+        raw_lap_time = _finite_float(self._read(row_bytes, 'LapCurrentLapTime'))
+        lap_time = self._clean_lap_time(raw_lap_time, lap, session_time, lap_dist_pct)
 
         lat = _finite_float(self._read(row_bytes, 'Lat'))
         lon = _finite_float(self._read(row_bytes, 'Lon'))
@@ -309,7 +366,9 @@ class IracingSampleMapper:
             is_on_track_val = self._read(row_bytes, 'IsOnTrackCar')
         if is_on_track_val is None:
             is_on_track_val = (track_surface is not None and track_surface >= 0)
-        active = bool(is_on_track_val) and not is_replay
+        # Filter 1-tick NotInWorld (-1) glitches iRacing emits during tow/reset transitions.
+        in_world = track_surface is None or track_surface >= 0
+        active = bool(is_on_track_val) and not is_replay and in_world
         on_pit_road = bool(self._read(row_bytes, 'OnPitRoad') or False)
 
         sessions_map = session_info.get('sessions') or {}

@@ -444,7 +444,9 @@ class Recorder:
         if self.file is None:
             self.data.mkdir(exist_ok=True, parents=True)
             self.file = (self.data/(self.meta['id']+'.jsonl')).open('a', encoding='utf-8')
-        self.file.write(json.dumps(row)+'\n')
+        compact = getattr(adapter, 'compact_row', None)
+        stored_row = compact(row) if compact else row
+        self.file.write(json.dumps(stored_row)+'\n')
         self.file.flush()
         self.last = wall
         self.last_row = row

@@ -18,8 +18,9 @@
       const isComplete=index=>{
         const lap=this.laps[index],lrows=lap.rows;
         if(lrows.length<2||lrows.some(row=>row.gap))return false;
-        const firstPct=lrows[0].lapDistPct,firstSurface=lrows[0].trackSurface;
+        const firstPct=lrows[0].lapDistPct,lastPct=lrows.at(-1).lapDistPct,firstSurface=lrows[0].trackSurface;
         if((Number.isFinite(firstPct)&&firstPct>0.05)||firstSurface===1||firstSurface===2)return false;
+        if(Number.isFinite(lastPct)&&lastPct<0.90)return false;
         if(index>0&&index<this.laps.length-1)return true;
         const lt0=lrows[0].lapTime;
         let maxLt=0;

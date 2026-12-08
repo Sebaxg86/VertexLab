@@ -9,8 +9,21 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from portable import export_session, import_session
 from session_preview import second_lap_preview
-from sims.iracing_ibt import IbtFile, find_matching_ibt, parse_ibt, reconcile_session_with_ibt
-from sims.schema import SIM_IRACING, TRACK_SURFACE_IN_PIT_STALL, TRACK_SURFACE_OFF_TRACK, TRACK_SURFACE_ON_TRACK
+from sims.iracing_ibt import (
+    IbtFile,
+    find_matching_ibt,
+    find_matching_ibts,
+    parse_ibt,
+    reconcile_session_with_ibt,
+    reconcile_session_with_ibts,
+)
+from sims.schema import (
+    SIM_IRACING,
+    TRACK_SURFACE_IN_PIT_STALL,
+    TRACK_SURFACE_NOT_IN_WORLD,
+    TRACK_SURFACE_OFF_TRACK,
+    TRACK_SURFACE_ON_TRACK,
+)
 from telemetry import analyze
 from tests.iracing_fixtures import IracingBinaryBuilder, circular_track_lat_lon
 
@@ -261,6 +274,77 @@ class IracingIbtTests(unittest.TestCase):
             self.assertEqual(restored['sim'], SIM_IRACING)
             self.assertEqual(restored['trackId'], 163)
             self.assertEqual(restored['sectors'], meta['sectors'])
+
+    def test_filters_not_in_world_glitches_and_fixes_sf_lap_time_reset_lag(self):
+        # Simulate iRacing crossing S/F from lap 1 (175.89s) -> lap 2 where LapCurrentLapTime lags ~0.2s
+        # before resetting, plus a 1-tick NotInWorld (-1) tow glitch on lap 0.
+        samples = [
+            self._make_sample(175.88, 1, 175.88, 0.999, 6.27),
+            self._make_sample(175.90, 2, 175.90, 0.001, 0.01),  # stale previous-lap clock!
+            self._make_sample(175.92, 2, 175.92, 0.002, 0.02),  # stale previous-lap clock!
+            self._make_sample(176.20, 2, 0.30, 0.010, 0.06),    # iRacing clock reset caught up
+            self._make_sample(176.22, 0, 0.32, 0.0, 0.0, PlayerTrackSurface=TRACK_SURFACE_NOT_IN_WORLD),  # glitch!
+            self._make_sample(176.24, 2, 0.34, 0.012, 0.08),
+        ]
+        parsed = parse_ibt(self.builder.build_ibt(samples))
+        rows = parsed['rows']
+        # The NotInWorld (-1) glitch tick must be dropped as inactive
+        self.assertEqual(len(rows), 5)
+        self.assertTrue(all(r['trackSurface'] != TRACK_SURFACE_NOT_IN_WORLD for r in rows))
+        # First two ticks of Lap 2 must have corrected elapsed lapTime (~0.00s, 0.02s), NOT 175.90s!
+        lap2_rows = [r for r in rows if r['lap'] == 2]
+        self.assertAlmostEqual(lap2_rows[0]['lapTime'], 0.0, places=4)
+        self.assertAlmostEqual(lap2_rows[1]['lapTime'], 0.02, places=4)
+        self.assertAlmostEqual(lap2_rows[2]['lapTime'], 0.30, places=4)
+
+    def test_reconciles_multiple_ibts_across_esc_garage_pause_with_compact_rows(self):
+        # iRacing creates separate .ibt files before and after ESC to garage.
+        ibt1_samples = [self._make_sample(100.0 + k * 0.1, 1, k * 0.1, k * 0.02, k * 0.1) for k in range(11)]
+        ibt2_samples = [self._make_sample(150.0 + k * 0.1, 2, k * 0.1, 0.5 + k * 0.02, 2.0 + k * 0.1) for k in range(11)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tel_dir = Path(tmp)
+            p1 = tel_dir / 'stint_part1.ibt'
+            p2 = tel_dir / 'stint_part2.ibt'
+            p1.write_bytes(self.builder.build_ibt(ibt1_samples, start_date=1735000000))
+            p2.write_bytes(self.builder.build_ibt(ibt2_samples, start_date=1735000050))
+
+            live_rows = [
+                dict(sim=SIM_IRACING, active=True, t=round(k * 0.1, 4), raceTime=100.0 + k * 0.1,
+                     timestamp=int((100.0 + k * 0.1) * 1000), lap=1, lapTime=k * 0.1,
+                     x=0.0, z=0.0, speed=150.0, breakBefore=False, videoTime=round(k * 0.1, 4))
+                for k in range(0, 11, 2)
+            ] + [
+                dict(sim=SIM_IRACING, active=True, t=round(1.0 + k * 0.1, 4), raceTime=150.0 + k * 0.1,
+                     timestamp=int((150.0 + k * 0.1) * 1000), lap=2, lapTime=k * 0.1,
+                     x=0.0, z=0.0, speed=150.0, breakBefore=(k == 0), videoTime=round(4.0 + k * 0.1, 4))
+                for k in range(0, 11, 2)
+            ]
+            meta = dict(
+                id='d' * 32, sim=SIM_IRACING, name='Practice · Spa', created=p1.stat().st_mtime - 10,
+                ended=p2.stat().st_mtime + 10, duration=2.0, version=2, carOrdinal=0, carId=169, trackId=163,
+                iracingSessionId=123456, iracingSubSessionId=654321, iracingSessionNum=0,
+                telemetrySource='irsdk-shm', offset=0,
+                syncSegments=[
+                    dict(tStart=0.0, tEnd=1.0, videoStart=0.0),
+                    dict(tStart=1.0, tEnd=2.0, videoStart=4.0),
+                ],
+                syncState='estimated',
+            )
+            matched = find_matching_ibts(tel_dir, meta, live_st_range=(100.0, 151.0))
+            self.assertEqual(matched, [p1, p2])
+
+            updated, rows = reconcile_session_with_ibts(meta, live_rows, matched)
+            self.assertEqual(updated['telemetrySource'], 'ibt')
+            self.assertEqual(len(updated['ibtPaths']), 2)
+            self.assertEqual(len(rows), 22)
+            # Compact rows must omit static session metadata like sectors/trackName
+            self.assertNotIn('sectors', rows[0])
+            self.assertNotIn('trackName', rows[0])
+            # Second segment must carry breakBefore=True and videoTime aligned to 4.0s
+            seg2 = next(r for r in rows if r['breakBefore'])
+            self.assertAlmostEqual(seg2['t'], 1.0, places=4)
+            self.assertAlmostEqual(seg2['videoTime'], 4.0, places=4)
 
 
 if __name__ == '__main__':

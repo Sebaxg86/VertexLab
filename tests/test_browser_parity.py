@@ -37,6 +37,12 @@ class BrowserParityTests(unittest.TestCase):
             dict(sim='iracing', t=5.0, timestamp=5000, lap=2, lapTime=0.0, lapDistPct=0.01, trackSurface=3, x=0.0, z=0.0, speed=155.0, breakBefore=False),
             dict(sim='iracing', t=6.0, timestamp=6000, lap=2, lapTime=1.0, lapDistPct=0.50, trackSurface=3, x=60.0, z=60.0, speed=155.0, breakBefore=False),
             dict(sim='iracing', t=7.0, timestamp=7000, lap=2, lapTime=2.0, lapDistPct=0.99, trackSurface=3, x=2.0, z=1.0, speed=155.0, breakBefore=False),
+            # Aborted middle lap (only 3% completed before ESC/reset) -> partial=True
+            dict(sim='iracing', t=8.0, timestamp=8000, lap=3, lapTime=0.0, lapDistPct=0.005, trackSurface=3, x=0.0, z=0.0, speed=155.0, breakBefore=False),
+            dict(sim='iracing', t=9.0, timestamp=9000, lap=3, lapTime=1.0, lapDistPct=0.03, trackSurface=3, x=15.0, z=0.0, speed=10.0, breakBefore=False),
+            # Final partial lap after pit reset -> partial=True
+            dict(sim='iracing', t=10.0, timestamp=10000, lap=4, lapTime=0.0, lapDistPct=0.99, trackSurface=1, x=0.0, z=0.0, speed=20.0, breakBefore=False),
+            dict(sim='iracing', t=11.0, timestamp=11000, lap=4, lapTime=1.0, lapDistPct=0.10, trackSurface=2, x=40.0, z=0.0, speed=60.0, breakBefore=False),
         ]
         root = Path(__file__).resolve().parents[1]
         result = subprocess.run(
@@ -45,5 +51,5 @@ class BrowserParityTests(unittest.TestCase):
         )
         browser = json.loads(result.stdout)
         expected = analyze(rows)
-        self.assertEqual([l['partial'] for l in expected], [True, False, False])
-        self.assertEqual([l['partial'] for l in browser], [True, False, False])
+        self.assertEqual([l['partial'] for l in expected], [True, False, False, True, True])
+        self.assertEqual([l['partial'] for l in browser], [True, False, False, True, True])
