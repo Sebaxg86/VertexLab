@@ -639,6 +639,30 @@ body:not(.live-view) .pedal-track i {
 .pedal-col.throttle-pedal span { color: #6ce3a0; }
 .pedal-col.brake-pedal span { color: #ff7785; }
 .pedal-col.clutch-pedal span { color: #6eb6ff; }
+.pedal-col.brake-pedal.is-abs #instant-brake {
+  --pedal-color: #ffd84d;
+  background: linear-gradient(180deg, #fff199, #ffd84d 40%, #cf9615);
+  box-shadow: 0 0 11px #ffd84dbb;
+}
+.pedal-col.brake-pedal.is-abs output { color: #ffe885; }
+.pedal-col.brake-pedal.is-abs span { color: #ffd84d; text-shadow: 0 0 8px #ffd84d66; }
+.abs-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  margin-right: 7px;
+  border: 1px solid #ffd84d;
+  border-radius: 2px;
+  background: #3a2d08;
+  color: #ffe885;
+  font-family: RaceNumbers, 'Segoe UI', sans-serif;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  line-height: 1.1;
+  vertical-align: 2px;
+  box-shadow: 0 0 10px #ffd84d38;
+}
 
 .steering-g-body {
   display: grid;

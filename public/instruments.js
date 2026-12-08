@@ -21,13 +21,43 @@
     const maximum = engine ? sample.engineMaxRpm : finite(observedPeak) && observedPeak>0 ? observedPeak : null;
     return {maximum,engine,ratio:maximum && finite(sample?.rpm) ? Math.max(0,Math.min(1,sample.rpm/maximum)) : null};
   }
+  function effectiveShiftRange(shiftLights) {
+    if (!shiftLights) return null;
+    const first = shiftLights.firstRpm, last = shiftLights.lastRpm, blink = shiftLights.blinkRpm, redline = shiftLights.redlineRpm;
+    if (!finite(first) || !finite(blink) || blink <= first) return null;
+    // Some iRacing cars (e.g. BMW M2 G87) collapse SLShiftRPM == SLLastRPM == SLBlinkRPM well
+    // below DriverCarRedLine, making ShiftIndicatorPct hit 1.0 hundreds of RPM before the in-car
+    // dash actually flashes. When blink has no distinct stage above lastRpm and redline is higher,
+    // place the blink point 65% of the way from lastRpm toward redline (capped at 98.5% redline).
+    const collapsed = finite(last) && blink <= last && finite(redline) && redline > blink + 50;
+    const effectiveBlink = collapsed
+      ? Math.max(blink, Math.min(redline * 0.985, last + (redline - last) * 0.65))
+      : blink;
+    return {firstRpm: first, blinkRpm: effectiveBlink, adjusted: collapsed};
+  }
   function shiftProgress(sample, shiftLights=null) {
+    const range = effectiveShiftRange(shiftLights);
+    if (range?.adjusted && finite(sample?.rpm)) {
+      return Math.max(0, Math.min(1, (sample.rpm - range.firstRpm) / (range.blinkRpm - range.firstRpm)));
+    }
     if (finite(sample?.shiftIndicatorPct)) return Math.max(0, Math.min(1, sample.shiftIndicatorPct));
-    const first = shiftLights?.firstRpm, blink = shiftLights?.blinkRpm;
-    if (finite(sample?.rpm) && finite(first) && finite(blink) && blink > first) {
-      return Math.max(0, Math.min(1, (sample.rpm - first) / (blink - first)));
+    if (range && finite(sample?.rpm)) {
+      return Math.max(0, Math.min(1, (sample.rpm - range.firstRpm) / (range.blinkRpm - range.firstRpm)));
     }
     return null;
+  }
+  function isAbsActive(sample) {
+    return Boolean(sample?.absActive) && (!finite(sample?.brake) || sample.brake > 1);
+  }
+  function absHighlightColor(baseColor) {
+    if (typeof baseColor === 'string') {
+      const match = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(baseColor.trim());
+      if (match) {
+        const r = parseInt(match[1], 16), g = parseInt(match[2], 16), b = parseInt(match[3], 16);
+        if (r >= 180 && g >= 130 && b <= 140) return '#2de8ff';
+      }
+    }
+    return '#ffd84d';
   }
   function revLights(ratio, gear, speed, wasShifting=false, live=false, shiftPct=null) {
     if (finite(shiftPct)) {
@@ -133,6 +163,6 @@
     const scale = Math.max(2, Math.hypot(lat, lon));
     return {x: -lat/scale*radius, y: lon/scale*radius};
   }
-  root.RaceInstruments = {values,steeringDegrees,formatSteeringDegrees,inputTraceWindow,duration,rpmReference,shiftProgress,revLights,revSweep,gearDisplay,gPointOffset};
+  root.RaceInstruments = {values,steeringDegrees,formatSteeringDegrees,inputTraceWindow,isAbsActive,absHighlightColor,duration,rpmReference,effectiveShiftRange,shiftProgress,revLights,revSweep,gearDisplay,gPointOffset};
   if (typeof module !== 'undefined') module.exports = root.RaceInstruments;
 })(globalThis);

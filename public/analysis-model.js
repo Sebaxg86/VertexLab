@@ -1,7 +1,7 @@
 (function(root){
   function clock(seconds){const ms=Math.max(0,Math.round(seconds*1000));return `${Math.floor(ms/60000)}:${String(Math.floor(ms/1000)%60).padStart(2,'0')}.${String(ms%1000).padStart(3,'0')}`;}
   function bounds(lap){return {start:lap?.rows[0]?.t||0,end:lap?.rows.at(-1)?.t||0};}
-  function sessionRows(laps){let offset=0;return laps.flatMap(lap=>{const rows=lap.rows.map(row=>({source:row,t:row.t,speed:row.speed,rpm:row.rpm,throttle:row.throttle,brake:row.brake,clutch:row.clutch,lapTime:row.lapTime,raceTime:row.raceTime,gap:row.gap,breakBefore:row.breakBefore,lapId:lap.id,lapDistance:row.d,d:offset+row.d}));offset+=lap.rows.at(-1)?.d||0;return rows;});}
+  function sessionRows(laps){let offset=0;return laps.flatMap(lap=>{const rows=lap.rows.map(row=>({source:row,t:row.t,speed:row.speed,rpm:row.rpm,throttle:row.throttle,brake:row.brake,clutch:row.clutch,absActive:row.absActive,lapTime:row.lapTime,raceTime:row.raceTime,gap:row.gap,breakBefore:row.breakBefore,lapId:lap.id,lapDistance:row.d,d:offset+row.d}));offset+=lap.rows.at(-1)?.d||0;return rows;});}
   function instrumentSample(sample){return sample?.source?{...sample.source,t:sample.t,d:sample.d,lapId:sample.lapId,lapDistance:sample.lapDistance}:sample;}
   function atDistance(lap,distance){
     const rows=lap?.rows||[];

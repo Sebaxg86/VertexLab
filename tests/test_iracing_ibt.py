@@ -380,6 +380,17 @@ class IracingIbtTests(unittest.TestCase):
         self.assertAlmostEqual(laps[0]['officialTime'], 11.985, places=4)
         self.assertTrue(laps[1]['partial'])
 
+    def test_brake_abs_active_extracted_from_ibt(self):
+        samples = [
+            self._make_sample(10.0, 1, 0.0, 0.05, 0.1, Brake=0.35, BrakeABSactive=False),
+            self._make_sample(10.1, 1, 0.1, 0.06, 0.12, Brake=0.82, BrakeABSactive=True),
+            self._make_sample(10.2, 1, 0.2, 0.07, 0.14, Brake=0.0, BrakeABSactive=False),
+        ]
+        rows = parse_ibt(self.builder.build_ibt(samples))['rows']
+        self.assertFalse(rows[0]['absActive'])
+        self.assertTrue(rows[1]['absActive'])
+        self.assertFalse(rows[2]['absActive'])
+
 
 if __name__ == '__main__':
     unittest.main()

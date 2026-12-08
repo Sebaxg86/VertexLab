@@ -98,6 +98,7 @@ STANDARD_VARS = (
     ('Gear', VAR_TYPE_INT, 1, False, '', '-1=reverse 0=neutral 1..n=current gear'),
     ('Throttle', VAR_TYPE_FLOAT, 1, False, '%', '0=off throttle to 1=full throttle'),
     ('Brake', VAR_TYPE_FLOAT, 1, False, '%', '0=brake released to 1=max pedal force'),
+    ('BrakeABSactive', VAR_TYPE_BOOL, 1, False, '', 'true if abs is currently reducing brake force pressure'),
     ('Clutch', VAR_TYPE_FLOAT, 1, False, '%', '0=disengaged to 1=fully engaged'),
     ('SteeringWheelAngle', VAR_TYPE_FLOAT, 1, False, 'rad', 'Steering wheel angle'),
     ('SteeringWheelAngleMax', VAR_TYPE_FLOAT, 1, False, 'rad', 'Steering wheel max angle'),

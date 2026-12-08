@@ -33,7 +33,7 @@ for (let index=0; index<4; index++) {
 for (const [index, metric] of metricDefs.entries()) {
   const card = document.createElement('article');
   card.className = 'metric-card';
-  card.innerHTML = `<div class="metric-heading"><h3 class="metric-name">${metric.name}</h3><div class="metric-number"><output id="value-${metric.key}">—</output><span class="metric-unit">${metric.unit}</span></div></div><canvas id="${index === 0 ? 'charts' : 'chart-' + metric.key}" aria-label="${metric.name} por tiempo" data-key="${metric.key}"></canvas>`;
+  card.innerHTML = `<div class="metric-heading"><h3 class="metric-name">${metric.name}</h3><div class="metric-number">${metric.key === 'brake' ? '<span id="brake-abs-badge" class="abs-pill" hidden>ABS</span>' : ''}<output id="value-${metric.key}">—</output><span class="metric-unit">${metric.unit}</span></div></div><canvas id="${index === 0 ? 'charts' : 'chart-' + metric.key}" aria-label="${metric.name} por tiempo" data-key="${metric.key}"></canvas>`;
   $('telemetry-rows').append(card);
 }
 
@@ -496,10 +496,67 @@ function drawInputTrace(traceSource, hasClutch) {
     }
     ctx.restore();
   };
+  const drawBrakeAbsOverlay = () => {
+    const absSegments = [];
+    let current = [], prevT = null;
+    for (const row of win.points) {
+      const ts = row?.[timeKey], val = row?.brake;
+      const valid = Number.isFinite(ts) && Number.isFinite(val);
+      const broken = !valid || row.gap || row.breakBefore || (prevT !== null && ts - prevT > 1.0);
+      if (broken || !RaceInstruments.isAbsActive(row)) {
+        if (current.length) { absSegments.push(current); current = []; }
+        prevT = valid ? ts : null;
+        if (!valid || !RaceInstruments.isAbsActive(row)) continue;
+      }
+      current.push([xOf(ts), yOf(val)]);
+      prevT = ts;
+    }
+    if (current.length) absSegments.push(current);
+    if (!absSegments.length) return;
+    ctx.save();
+    ctx.beginPath(); ctx.rect(padX, padTop - 2, plotW + 1, plotH + 4); ctx.clip();
+    const grad = ctx.createLinearGradient(0, padTop, 0, padTop + plotH);
+    grad.addColorStop(0, 'rgba(255,216,77,0.22)');
+    grad.addColorStop(1, 'rgba(255,216,77,0)');
+    ctx.fillStyle = grad;
+    for (const seg of absSegments) {
+      if (seg.length < 2) continue;
+      ctx.beginPath();
+      ctx.moveTo(seg[0][0], padTop + plotH);
+      for (const pt of seg) ctx.lineTo(pt[0], pt[1]);
+      ctx.lineTo(seg.at(-1)[0], padTop + plotH);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.strokeStyle = '#ffd84d';
+    ctx.lineWidth = 2.3;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.shadowColor = '#ffd84d';
+    ctx.shadowBlur = 4;
+    ctx.beginPath();
+    for (const seg of absSegments) {
+      if (seg.length === 1) {
+        ctx.moveTo(seg[0][0] - 1.5, seg[0][1]);
+        ctx.lineTo(seg[0][0] + 1.5, seg[0][1]);
+      } else {
+        ctx.moveTo(seg[0][0], seg[0][1]);
+        for (let i = 1; i < seg.length; i++) ctx.lineTo(seg[i][0], seg[i][1]);
+      }
+    }
+    ctx.stroke();
+    const lastRow = win.points.at(-1);
+    if (RaceInstruments.isAbsActive(lastRow) && Number.isFinite(lastRow?.[timeKey]) && Number.isFinite(lastRow?.brake)) {
+      ctx.fillStyle = '#ffd84d';
+      ctx.beginPath(); ctx.arc(Math.min(w - padX, xOf(lastRow[timeKey])), yOf(lastRow.brake), 2.5, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  };
   if (hasClutch && win.points.some(r => Number.isFinite(r?.clutch) && r.clutch > 0.5)) {
     drawSeries('clutch', '#3b9eff', null, 1.4);
   }
   drawSeries('brake', '#ff4657', 'rgba(255,70,87,0.13)', 1.9);
+  drawBrakeAbsOverlay();
   drawSeries('throttle', '#4be38f', 'rgba(75,227,143,0.11)', 1.9);
 }
 function drawInstruments(sample, traceOverride=null) {
@@ -521,6 +578,7 @@ function drawInstruments(sample, traceOverride=null) {
   textValue('rpm-scale',ratio === null ? 'Sin datos del motor' : `${engine?'Máximo del motor':'Pico medido · referencia visual'} · ${Math.round(maximum).toLocaleString('es-MX')} RPM`);
   $('rev-lights').classList.toggle('no-reading',ratio===null);
   const shiftLightsMeta = session ? session.meta?.shiftLights : sample?.shiftLights || latest?.packet?.shiftLights || null;
+  const shiftRange = RaceInstruments.effectiveShiftRange(shiftLightsMeta);
   const shiftPct = RaceInstruments.shiftProgress(sample, shiftLightsMeta);
   const shiftKey=`${session?session.meta.id:'live:'+liveRpmCar}:${gear}`;
   const keepShift=(!session||playing)&&shiftMemory.key===shiftKey&&shiftMemory.active;
@@ -529,8 +587,8 @@ function drawInstruments(sample, traceOverride=null) {
   const lights=RaceInstruments.revLights(revSweepState.ratio,gear,sample?.speed,keepShift&&!revSweepState.active,document.body.classList.contains('live-view'),shiftPct);
   shiftMemory={key:shiftKey,active:lights.shift};
   $('rev-lights').classList.toggle('shift-alert',lights.shift);
-  $('rev-lights').setAttribute('title',shiftPct!==null && shiftLightsMeta?.firstRpm && shiftLightsMeta?.blinkRpm
-    ? `Luces de cambio reales · inicio ${Math.round(shiftLightsMeta.firstRpm).toLocaleString('es-MX')} RPM · cambio ${Math.round(shiftLightsMeta.blinkRpm).toLocaleString('es-MX')} RPM`
+  $('rev-lights').setAttribute('title',shiftPct!==null && shiftRange
+    ? `Luces de cambio reales · inicio ${Math.round(shiftRange.firstRpm).toLocaleString('es-MX')} RPM · cambio ${Math.round(shiftRange.blinkRpm).toLocaleString('es-MX')} RPM`
     : `Aviso de cambio estimado al 88% · ${maximum?Math.round(maximum*.88).toLocaleString('es-MX'):'—'} RPM · luces de las orillas al centro`);
   [...$('rev-lights').children].forEach((led,index)=>{led.classList.toggle('lit',lights.lit[index]);led.style.setProperty('--led-strength',lights.levels[index]);});
   $('instant-gear').dataset.highRpm = engine && ratio !== null && ratio>.95 ? 'true' : 'false';
@@ -546,6 +604,9 @@ function drawInstruments(sample, traceOverride=null) {
   textValue('steering-value', steerLabel);
   $('steering-icon').setAttribute('aria-label', `Dirección: ${steerLabel}${steering.exact ? ' (ángulo real del volante)' : ''}`);
   $('steering-icon').setAttribute('title', steering.exact ? 'Ángulo real del volante en grados' : 'Ángulo estimado del volante en grados');
+  const absNow = RaceInstruments.isAbsActive(sample);
+  $('pedal-brake-col').classList.toggle('is-abs', absNow);
+  textValue('pedal-brake-label', absNow ? 'ABS' : 'FRE');
   const hasClutch = session
     ? sessionHasClutch
     : (Number.isFinite(sample?.clutch) || liveHistory.some(row => Number.isFinite(row?.clutch)));
@@ -610,6 +671,10 @@ function drawMetrics(sample, laps) {
     const value = observed?.[metric.key];
     const duration = metric.divisor ? RaceInstruments.duration(value) : null;
     textValue('value-'+metric.key,duration ? duration.text : Number.isFinite(value) ? value.toFixed(metric.decimals) : '—');
+    if (metric.key === 'brake') {
+      const badge = $('brake-abs-badge');
+      if (badge) badge.hidden = !RaceInstruments.isAbsActive(observed);
+    }
     if (duration) $('value-' + metric.key).nextElementSibling.textContent=duration.unit;
     const id = index === 0 ? 'charts' : 'chart-' + metric.key, element = $(id), rect = frameRects.get(id);
     element.classList.toggle('live-chart', !session);
@@ -630,21 +695,52 @@ function drawMetrics(sample, laps) {
     const segments=[];chartSegments.set(metric.key,segments);
     for (const item of series) {
       const hovered=analysisHover?.kind==='chart'&&analysisHover.key===metric.key&&analysisHover.lapId===item.id;
+      const baseColor = session ? colors[item.id % colors.length] : colors[0];
+      const absOverlay = metric.key === 'brake';
+      const absSegments = [];
+      let absRun = [];
       chart.globalAlpha=analysisHover?.kind==='chart'&&analysisHover.key===metric.key&&!hovered ? .25 : 1;
       chart.shadowBlur=hovered?7:0;
-      chart.shadowColor=colors[item.id%colors.length];
-      chart.strokeStyle = session ? colors[item.id % colors.length] : colors[0]; chart.lineWidth = hovered?2.8:1.4; chart.beginPath();
+      chart.shadowColor=baseColor;
+      chart.strokeStyle = baseColor; chart.lineWidth = hovered?2.8:1.4; chart.beginPath();
       let previous = null;
-      for (const row of RaceRender.reduce(item.rows,session?(allMode?'t':'elapsed'):'liveTime',metric.key,session?range.start:end-liveChartSpan,session?range.end:end,right-left)) {
-        if (!Number.isFinite(row[metric.key])) { previous = null; continue; }
+      for (const row of RaceRender.reduce(item.rows,session?(allMode?'t':'elapsed'):'liveTime',metric.key,session?range.start:end-liveChartSpan,session?range.end:end,right-left,absOverlay?'absActive':null)) {
+        if (!Number.isFinite(row[metric.key])) {
+          if (absRun.length) { absSegments.push(absRun); absRun = []; }
+          previous = null; continue;
+        }
         const p = point(row);
         if(previous&&!row.gap&&!row.breakBefore&&Math.max(p[0],previous[0])>=left&&Math.min(p[0],previous[0])<=right)segments.push({a:{x:previous[0],y:previous[1],t:previous.row.t,d:previous.row.d,row:previous.row},b:{x:p[0],y:p[1],t:row.t,d:row.d,row},lapId:allMode?row.lapId:item.id});
         p.row=row;
         if (!previous || row.gap || row.breakBefore) chart.moveTo(...p);
         else { if (metric.step) chart.lineTo(p[0], previous[1]); chart.lineTo(...p); }
+        if (absOverlay) {
+          if (row.gap || row.breakBefore) { if (absRun.length) { absSegments.push(absRun); absRun = []; } }
+          if (RaceInstruments.isAbsActive(row)) absRun.push(p);
+          else if (absRun.length) { absSegments.push(absRun); absRun = []; }
+        }
         previous = p;
       }
+      if (absRun.length) absSegments.push(absRun);
       chart.stroke();
+      if (absSegments.length) {
+        const absColor = RaceInstruments.absHighlightColor(baseColor);
+        chart.strokeStyle = absColor;
+        chart.lineWidth = hovered ? 3.4 : 2.3;
+        chart.shadowBlur = hovered ? 8 : 4;
+        chart.shadowColor = absColor;
+        chart.beginPath();
+        for (const run of absSegments) {
+          if (run.length === 1) {
+            chart.moveTo(run[0][0] - 1.5, run[0][1]);
+            chart.lineTo(run[0][0] + 1.5, run[0][1]);
+          } else {
+            chart.moveTo(run[0][0], run[0][1]);
+            for (let i = 1; i < run.length; i++) chart.lineTo(run[i][0], run[i][1]);
+          }
+        }
+        chart.stroke();
+      }
     }
     chart.globalAlpha=1;chart.shadowBlur=0;
     chart.restore();

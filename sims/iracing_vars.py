@@ -231,7 +231,7 @@ class IracingSampleMapper:
     _NAMES = (
         'SessionTime', 'SessionNum', 'Lap', 'LapCompleted',
         'LapCurrentLapTime', 'LapLastLapTime', 'LapBestLapTime', 'LapDist', 'LapDistPct',
-        'Speed', 'VelocityX', 'VelocityY', 'YawRate', 'RPM', 'ShiftIndicatorPct', 'Gear', 'Throttle', 'Brake', 'Clutch',
+        'Speed', 'VelocityX', 'VelocityY', 'YawRate', 'RPM', 'ShiftIndicatorPct', 'Gear', 'Throttle', 'Brake', 'BrakeABSactive', 'Clutch',
         'SteeringWheelAngle', 'SteeringWheelAngleMax',
         'Lat', 'Lon', 'Alt', 'LatAccel', 'LongAccel', 'VertAccel',
         'LFspeed', 'RFspeed', 'LRspeed', 'RRspeed',
@@ -329,9 +329,11 @@ class IracingSampleMapper:
         throttle_raw = _finite_float(self._read(row_bytes, 'Throttle'), 0.0)
         brake_raw = _finite_float(self._read(row_bytes, 'Brake'), 0.0)
         clutch_raw = _finite_float(self._read(row_bytes, 'Clutch'))
+        abs_raw = self._read(row_bytes, 'BrakeABSactive')
         throttle = _clamp(throttle_raw * 100.0, 0.0, 100.0)
         brake = _clamp(brake_raw * 100.0, 0.0, 100.0)
         clutch = _clamp((1.0 - clutch_raw) * 100.0, 0.0, 100.0) if clutch_raw is not None else None
+        abs_active = bool(abs_raw) if abs_raw is not None else None
 
         steer_rad = _finite_float(self._read(row_bytes, 'SteeringWheelAngle'))
         steer_max_rad = _finite_float(self._read(row_bytes, 'SteeringWheelAngleMax'))
@@ -480,6 +482,8 @@ class IracingSampleMapper:
             'incidents': incidents,
             'originLatLon': projector.origin,
         }
+        if abs_active is not None:
+            row['absActive'] = abs_active
         if lap_last_time is not None:
             row['lapLastTime'] = lap_last_time
         return row

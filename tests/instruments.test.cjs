@@ -120,3 +120,54 @@ test('inputTraceWindow slices the trailing time window with a continuous leading
   assert.deepEqual(inputTraceWindow([],'t',5,6).points,[]);
   assert.deepEqual(inputTraceWindow(rows,'t',NaN,6).points,[]);
 });
+
+test('collapsed iRacing shift curves (e.g. BMW M2 G87) delay blue blink closer to redline without altering GR86',()=>{
+  const {effectiveShiftRange,shiftProgress,revLights}=require('../public/instruments.js');
+  // GR86 has distinct blinkRpm > lastRpm -> untouched
+  const gr86={firstRpm:6130,shiftRpm:6690,lastRpm:6800,blinkRpm:7210,redlineRpm:7500};
+  assert.equal(effectiveShiftRange(gr86).adjusted,false);
+  assert.equal(effectiveShiftRange(gr86).blinkRpm,7210);
+  assert.equal(shiftProgress({rpm:7210,shiftIndicatorPct:1},gr86),1);
+
+  // BMW M2 collapses shift == last == blink == 6600 below redline 7000
+  const bmw={firstRpm:6000,shiftRpm:6600,lastRpm:6600,blinkRpm:6600,redlineRpm:7000};
+  const range=effectiveShiftRange(bmw);
+  assert.equal(range.adjusted,true);
+  assert.equal(range.blinkRpm,6860);
+  // At 6600 and 6800 RPM (even though iRacing reports ShiftIndicatorPct=1.0), stay in solid LEDs
+  const at6600=shiftProgress({rpm:6600,shiftIndicatorPct:1},bmw);
+  assert.ok(at6600>0.65 && at6600<0.75);
+  assert.equal(revLights(6600/7000,4,135,false,false,at6600).shift,false);
+  const at6800=shiftProgress({rpm:6800,shiftIndicatorPct:1},bmw);
+  assert.ok(at6800>0.90 && at6800<0.96);
+  assert.equal(revLights(6800/7000,4,138,false,false,at6800).shift,false);
+  // At 6900 RPM (matching in-car dash shift flash), blink blue
+  const at6900=shiftProgress({rpm:6900,shiftIndicatorPct:1},bmw);
+  assert.equal(at6900,1);
+  assert.equal(revLights(6900/7000,4,140,false,false,at6900).shift,true);
+});
+
+test('ABS helpers highlight yellow normally, switch to high-contrast cyan on amber/yellow traces, and preserve flagged points in chart reduction',()=>{
+  const {isAbsActive,absHighlightColor}=require('../public/instruments.js');
+  const {reduce}=require('../public/render-model.js');
+  assert.equal(isAbsActive({absActive:true,brake:75}),true);
+  assert.equal(isAbsActive({absActive:true,brake:0}),false);
+  assert.equal(isAbsActive({absActive:false,brake:90}),false);
+  assert.equal(absHighlightColor('#ff414c'),'#ffd84d');
+  assert.equal(absHighlightColor('#b8c4d2'),'#ffd84d');
+  assert.equal(absHighlightColor('#69baff'),'#ffd84d');
+  assert.equal(absHighlightColor('#bc91ff'),'#ffd84d');
+  // Amber/yellow lap color (#ffb65b) gets high-contrast cyan instead of yellow
+  assert.equal(absHighlightColor('#ffb65b'),'#2de8ff');
+  assert.equal(absHighlightColor('#ffd84d'),'#2de8ff');
+
+  // Chart downsampling preserves an ABS-active interior point inside a pixel bucket
+  const bucketRows=[
+    {t:0.0,brake:20,absActive:false},
+    {t:0.1,brake:90,absActive:false},
+    {t:0.2,brake:82,absActive:true},
+    {t:0.3,brake:30,absActive:false},
+  ];
+  const reduced=reduce(bucketRows,'t','brake',0,10,10,'absActive');
+  assert.ok(reduced.some(r=>r.absActive===true&&r.brake===82));
+});

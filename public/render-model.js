@@ -1,10 +1,10 @@
 /* Display-only reduction; recordings and analysis samples remain untouched. */
 (function(root){
   function lower(rows,key,value){let a=0,b=rows.length;while(a<b){const m=(a+b)>>>1;if(rows[m][key]<value)a=m+1;else b=m;}return a;}
-  function reduce(rows,x,y,start,end,width){
+  function reduce(rows,x,y,start,end,width,flagKey=null){
     const first=Math.max(0,lower(rows,x,start)-1),last=Math.min(rows.length,lower(rows,x,end)+1),out=[];
     let bucket=[],column=null;
-    function flush(){if(!bucket.length)return;let min=0,max=0;for(let i=1;i<bucket.length;i++){if(bucket[i][y]<bucket[min][y])min=i;if(bucket[i][y]>bucket[max][y])max=i;}for(const i of [...new Set([0,min,max,bucket.length-1])].sort((a,b)=>a-b))out.push(bucket[i]);bucket=[];}
+    function flush(){if(!bucket.length)return;let min=0,max=0,flagged=-1;for(let i=0;i<bucket.length;i++){if(bucket[i][y]<bucket[min][y])min=i;if(bucket[i][y]>bucket[max][y])max=i;if(flagKey&&bucket[i][flagKey]&&(flagged<0||bucket[i][y]>bucket[flagged][y]))flagged=i;}const picks=[0,min,max,bucket.length-1];if(flagged>=0)picks.push(flagged);for(const i of [...new Set(picks)].sort((a,b)=>a-b))out.push(bucket[i]);bucket=[];}
     for(let i=first;i<last;i++){const row=rows[i],next=Math.floor((row[x]-start)/Math.max(.001,end-start)*width);if(row.gap||row.breakBefore||!Number.isFinite(row[y])){flush();out.push(row);column=null;continue;}if(next!==column){flush();column=next;}bucket.push(row);}flush();return out;
   }
   function extent(rows,x,y,start,end){let min=0,max=1;const a=Math.max(0,lower(rows,x,start)-1),b=Math.min(rows.length,lower(rows,x,end)+1);for(let i=a;i<b;i++){const v=rows[i][y];if(Number.isFinite(v)){min=Math.min(min,v);max=Math.max(max,v);}}return [min,max];}
