@@ -207,7 +207,7 @@ $('auto').onchange = action(async () => { await api('auto', {enabled: $('auto').
 $('record').onclick = requestManualRecording;
 $('manual-record-confirm').onclick = action(async () => {
   if(manualBusy||latest?.recording)return;
-  if(!liveConnection().online){$('manual-record-error').hidden=false;$('manual-record-error').textContent='Conecta Forza antes de iniciar la grabación.';return;}
+  if(!liveConnection().online){$('manual-record-error').hidden=false;$('manual-record-error').textContent='Conecta tu simulador antes de iniciar la grabación.';return;}
   manualBusy=true;syncCaptureControls(latest);
   try{await api('start',{name:manualRequestedName});closeManualRecordingDialog();await list();}
   catch(error){$('manual-record-error').hidden=false;$('manual-record-error').textContent=error.message;}

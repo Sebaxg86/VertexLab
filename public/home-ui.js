@@ -18,7 +18,7 @@ function updateHomeLive(){
  renderLiveVehicle('home-live-description',online,browser?'Prueba la telemetría en tiempo real con un 2022 Toyota GR86. Para capturar tus carreras usa VertexConnect en Windows.':online?liveCarMemory?.name||connectedText:waitingText);
  const enter=$('home-live-entry').querySelector('.home-enter');
  if(enter)enter.firstChild.textContent=browser?'PROBAR TELEMETRÍA EN TIEMPO REAL ':'ENTRAR AL TABLERO ';
- $('home-live-entry').setAttribute('aria-label',browser?'Probar telemetría en tiempo real demo':online?'Entrar a LIVE, Forza conectado':'Entrar al tablero, OFFLINE');
+ $('home-live-entry').setAttribute('aria-label',browser?'Probar telemetría en tiempo real demo':online?'Entrar a LIVE, simulador conectado':'Entrar al tablero, OFFLINE');
 }
 function openHome(){
  globalThis.VertexMobileFocus?.exit?.(false);
