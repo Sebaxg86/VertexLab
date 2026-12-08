@@ -302,6 +302,55 @@ class ConnectTests(unittest.TestCase):
             fallback = default_sessions_dir(install_dir)
         self.assertEqual(fallback, Path.home() / 'Documents' / 'VertexLab' / 'Sessions')
 
+    def test_iracing_only_wizard_and_app_ini_and_obs_scene_bindings(self):
+        ir_dir = Path(self.tmp.name) / 'Documents' / 'iRacing'
+        tel_dir = ir_dir / 'telemetry'
+        tel_dir.mkdir(parents=True)
+        ini_path = ir_dir / 'app.ini'
+        ini_path.write_text('[Misc]\nirsdkAutoLogDisk=0\t; auto log\n', encoding='utf-8')
+
+        self.runtime.command('connect/sim', {'simSource': 'iracing', 'iracingTelemetryDir': str(tel_dir)})
+        self.assertFalse(self.runtime.status()['connect']['iracingIni']['ready'])
+
+        ini_res = self.runtime.command('connect/iracing-ini', {})
+        self.assertTrue(ini_res['iracingIni']['ready'])
+        self.assertTrue(self.runtime.status()['connect']['iracingIni']['ready'])
+
+        # Simulate active iRacing live signal and confirm step 1 via unified confirm.
+        self.runtime.ingest_row({'sim': 'iracing', 'active': True, 'speed': 30, 'carName': 'Toyota GR86'})
+        self.runtime.pending.join()
+        self.runtime.command('connect/sim', {'confirm': True})
+        self.assertTrue(self.runtime.iracing_confirmed)
+
+        # Connect OBS with suggested scene auto-binding during first-run setup.
+        fake_setup = {
+            'currentScene': 'iRacing',
+            'scenes': [{'name': 'iRacing', 'hasCapture': True, 'detectedSim': 'iracing'}],
+            'suggestedScenes': {'iracing': 'iRacing', 'fh6': None},
+            'checks': [
+                {'id': 'format', 'status': 'ok', 'label': 'Hybrid MP4', 'detail': '', 'fixable': False},
+                {'id': 'encoder', 'status': 'ok', 'label': 'NVENC H.264', 'detail': '', 'fixable': False},
+                {'id': 'scene', 'status': 'ok', 'label': 'Escena "iRacing"', 'detail': '', 'fixable': False},
+            ],
+            'canQuickFixOutput': False,
+            'allOk': True,
+            'hasErrors': False,
+        }
+        self.obs.sim_scenes = {}
+        self.obs.inspect_setup = lambda: fake_setup
+        self.obs.create_sim_scene = lambda sim_id: {'sceneName': f'VertexLab · {sim_id}', 'setup': fake_setup}
+        with patch('connect_service.protect_password', return_value=''):
+            self.runtime.command('connect/obs', {'port': 4455, 'password': ''})
+        self.assertEqual(self.config.values['obsSceneIracing'], 'iRacing')
+        self.assertEqual(self.obs.sim_scenes.get('iracing'), 'iRacing')
+
+        created = self.runtime.command('connect/obs-scene', {'action': 'create', 'sim': 'iracing'})
+        self.assertEqual(created['created']['iracing'], 'VertexLab · iracing')
+        self.assertEqual(ConnectConfig(self.config.path).values['obsSceneIracing'], 'VertexLab · iracing')
+
+        self.runtime.command('connect/complete', {'telemetryOnly': False, 'auto': True})
+        self.assertTrue(self.runtime.ready())
+
 
 if __name__ == '__main__':
     unittest.main()

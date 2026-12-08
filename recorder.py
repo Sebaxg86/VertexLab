@@ -276,6 +276,12 @@ class Recorder:
             on_begin = getattr(adapter, 'on_session_begin', None)
             if on_begin:
                 on_begin(meta)
+            prep_scene = getattr(self.obs, 'prepare_scene_for_sim', None)
+            if prep_scene and getattr(self.obs, 'enabled', False):
+                try:
+                    prep_scene(sim_id)
+                except Exception:
+                    pass
             anchor = self.obs_call('start')
             if self.obs.owned:
                 self._write_obs_lease()

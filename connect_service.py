@@ -7,6 +7,7 @@ from pathlib import Path
 
 from connect_config import ConnectConfig, protect_password
 from server import Runtime
+from sims.iracing_ini import default_iracing_app_ini, enable_iracing_auto_log, inspect_iracing_app_ini
 from sims.schema import SIM_FH6, SIM_IRACING
 
 
@@ -22,6 +23,7 @@ class ConnectRuntime(Runtime):
         self.show_window = None
         self.monitor_stop = threading.Event()
         self.monitor_thread = None
+        self._ini_cache = None
         iracing_config = dict(
             telemetryDir=config.values.get('iracingTelemetryDir') or None,
             replayDir=config.values.get('iracingReplayDir') or None,
@@ -36,6 +38,42 @@ class ConnectRuntime(Runtime):
         )
         self.recorder.auto = False
         self.recorder.mode = 'idle'
+        self._sync_obs_scenes()
+
+    def _sync_obs_scenes(self):
+        obs = self.recorder.obs
+        scenes = {}
+        ir_scene = str(self.config.values.get('obsSceneIracing') or '').strip()
+        fh_scene = str(self.config.values.get('obsSceneFh6') or '').strip()
+        if ir_scene:
+            scenes[SIM_IRACING] = ir_scene
+        if fh_scene:
+            scenes[SIM_FH6] = fh_scene
+        if hasattr(obs, 'sim_scenes'):
+            obs.sim_scenes = scenes
+
+    def _refresh_obs_setup(self):
+        obs = self.recorder.obs
+        inspect = getattr(obs, 'inspect_setup', None)
+        if inspect and obs.ws is not None and not getattr(obs, 'external_recording', False):
+            try:
+                return inspect()
+            except Exception:
+                return None
+        return None
+
+    def _iracing_ini_status(self, force=False):
+        ini_path = default_iracing_app_ini(telemetry_dir=self.config.values.get('iracingTelemetryDir') or None)
+        try:
+            st = ini_path.stat()
+            sig = (str(ini_path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = (str(ini_path), None, None)
+        if not force and self._ini_cache and self._ini_cache[0] == sig:
+            return dict(self._ini_cache[1])
+        info = inspect_iracing_app_ini(ini_path)
+        self._ini_cache = (sig, dict(info))
+        return info
 
     def ready(self):
         obs = self.recorder.obs
@@ -44,10 +82,12 @@ class ConnectRuntime(Runtime):
         return self.config.values['complete'] and udp_ok and (self.config.values['telemetryOnly'] or (obs.enabled and obs.ws is not None))
 
     def restore(self):
+        self._sync_obs_scenes()
         if self.config.values['complete'] and not self.config.values['telemetryOnly']:
             try:
                 self.recorder.obs.connect(self.config.values['obsPort'], self.config.password())
                 self.recorder.recover_obs_recording()
+                self._refresh_obs_setup()
             except ValueError as error:
                 self.setup_error = str(error)
         self.recorder.auto = self.ready() and self.config.values['auto']
@@ -104,6 +144,9 @@ class ConnectRuntime(Runtime):
                                  simSource=self.config.values.get('simSource', 'auto'),
                                  activeSim=result.get('activeSim'),
                                  reconcileIbt=bool(self.config.values.get('reconcileIbt', True)),
+                                 iracingIni=self._iracing_ini_status(),
+                                 obsSceneIracing=self.config.values.get('obsSceneIracing', ''),
+                                 obsSceneFh6=self.config.values.get('obsSceneFh6', ''),
                                  udpHost='127.0.0.1', udpPort=self.udp_port,
                                  obsPort=self.config.values['obsPort'], telemetryOnly=self.config.values['telemetryOnly'],
                                  dataPath=str(self.data), auto=self.config.values['auto'], error=self.setup_error)
@@ -190,6 +233,11 @@ class ConnectRuntime(Runtime):
                         self.stop_udp()
                         with self.live_lock:
                             self.live['udpError'] = None
+                    elif not self.sock:
+                        try:
+                            self.bind_udp(self.udp_port)
+                        except ValueError:
+                            pass
                 if 'reconcileIbt' in body:
                     if not isinstance(body['reconcileIbt'], bool):
                         raise ValueError('Valor inválido para reconciliación .ibt')
@@ -201,14 +249,39 @@ class ConnectRuntime(Runtime):
                         changes[key] = raw_dir
                         if raw_dir:
                             setattr(self.adapters[SIM_IRACING], attr, Path(raw_dir).expanduser())
+                        self._ini_cache = None
                 if body.get('confirmIracing') is True:
                     if not self.status()['connect']['iracingConnected']:
                         raise ValueError('Abre una sesión en iRacing para recibir telemetría')
                     self.iracing_confirmed = True
+                if body.get('confirm') is True:
+                    st = self.status()['connect']
+                    mode = changes.get('simSource', self.config.values.get('simSource', 'auto'))
+                    if mode == SIM_IRACING:
+                        if not st['iracingConnected']:
+                            raise ValueError('Abre una sesión en iRacing para recibir telemetría')
+                        self.iracing_confirmed = True
+                    elif mode == SIM_FH6:
+                        if not st['forzaConnected']:
+                            raise ValueError('Entra a Forza y conduce hasta recibir telemetría')
+                        self.forza_confirmed = True
+                    else:
+                        if st['iracingConnected']:
+                            self.iracing_confirmed = True
+                        if st['forzaConnected']:
+                            self.forza_confirmed = True
+                        if not (st['iracingConnected'] or st['forzaConnected']):
+                            raise ValueError('Entra a iRacing o Forza hasta recibir telemetría')
                 if changes:
                     self.config.save(**changes)
                 r.auto = self.ready() and self.config.values['auto']
                 r.mode = 'armed' if r.auto else 'idle'
+            elif name == 'connect/iracing-ini':
+                info = enable_iracing_auto_log(
+                    telemetry_dir=self.config.values.get('iracingTelemetryDir') or None,
+                )
+                self._ini_cache = None
+                return {'ok': True, 'iracingIni': info}
             elif name == 'connect/data':
                 path = Path(str(body.get('path', ''))).expanduser()
                 if not path.is_absolute():
@@ -224,7 +297,7 @@ class ConnectRuntime(Runtime):
                 self.config.save(dataPath=str(self.data))
             elif name == 'connect/obs':
                 if not (self.forza_confirmed or self.iracing_confirmed or self.config.values['complete']):
-                    raise ValueError('Primero conecta Forza')
+                    raise ValueError('Primero conecta tu simulador')
                 port = ConnectConfig.port(body.get('port', 4455))
                 self.config.save(obsPort=port)
                 password = str(body.get('password') or self.config.password())
@@ -232,9 +305,90 @@ class ConnectRuntime(Runtime):
                 secret = protect_password(password)
                 super().execute('obs', dict(port=port, password=password))
                 self.config.save(obsPort=port, obsSecret=secret)
+                self._sync_obs_scenes()
+                setup = self._refresh_obs_setup()
+                if setup and not self.config.values['complete']:
+                    suggested = setup.get('suggestedScenes') or {}
+                    scene_changes = {}
+                    if not self.config.values.get('obsSceneIracing') and suggested.get(SIM_IRACING):
+                        scene_changes['obsSceneIracing'] = suggested[SIM_IRACING]
+                    if not self.config.values.get('obsSceneFh6') and suggested.get(SIM_FH6):
+                        scene_changes['obsSceneFh6'] = suggested[SIM_FH6]
+                    if scene_changes:
+                        self.config.save(**scene_changes)
+                        self._sync_obs_scenes()
                 self.setup_error = None
                 r.auto = self.ready() and self.config.values['auto']
                 r.mode = 'armed' if r.auto else 'idle'
+            elif name == 'connect/obs-check':
+                if not (r.obs.enabled and r.obs.ws is not None):
+                    raise ValueError('Conecta OBS primero')
+                inspect = getattr(r.obs, 'inspect_setup', None)
+                if not inspect:
+                    raise ValueError('Diagnóstico de OBS no disponible')
+                setup = inspect()
+                return {'ok': True, 'setup': setup}
+            elif name == 'connect/obs-fix-output':
+                if not (r.obs.enabled and r.obs.ws is not None):
+                    raise ValueError('Conecta OBS primero')
+                fix = getattr(r.obs, 'apply_recommended_output', None)
+                if not fix:
+                    raise ValueError('Ajuste automático de OBS no disponible')
+                setup = fix()
+                return {'ok': True, 'setup': setup}
+            elif name == 'connect/obs-scene':
+                if not (r.obs.enabled and r.obs.ws is not None):
+                    raise ValueError('Conecta OBS primero')
+                action = str(body.get('action') or 'bind')
+                if action == 'create':
+                    target_sim = str(body.get('sim') or self.config.values.get('simSource', 'auto'))
+                    if target_sim == 'auto':
+                        targets = [SIM_IRACING, SIM_FH6]
+                    elif target_sim in (SIM_IRACING, SIM_FH6):
+                        targets = [target_sim]
+                    else:
+                        raise ValueError('Simulador inválido para escena de OBS')
+                    create = getattr(r.obs, 'create_sim_scene', None)
+                    if not create:
+                        raise ValueError('Creación de escena en OBS no disponible')
+                    created = {}
+                    changes = {}
+                    for sim_id in targets:
+                        res = create(sim_id)
+                        created[sim_id] = res['sceneName']
+                        if sim_id == SIM_IRACING:
+                            changes['obsSceneIracing'] = res['sceneName']
+                        elif sim_id == SIM_FH6:
+                            changes['obsSceneFh6'] = res['sceneName']
+                    if changes:
+                        self.config.save(**changes)
+                        self._sync_obs_scenes()
+                    return {'ok': True, 'created': created, 'setup': getattr(r.obs, 'setup_info', None)}
+                if action == 'activate':
+                    setter = getattr(r.obs, 'set_current_scene', None)
+                    if not setter:
+                        raise ValueError('Cambio de escena en OBS no disponible')
+                    setup = setter(body.get('sceneName', ''))
+                    return {'ok': True, 'setup': setup}
+                if action == 'bind':
+                    changes = {}
+                    if 'obsSceneIracing' in body:
+                        changes['obsSceneIracing'] = str(body.get('obsSceneIracing') or '').strip()
+                    if 'obsSceneFh6' in body:
+                        changes['obsSceneFh6'] = str(body.get('obsSceneFh6') or '').strip()
+                    if changes:
+                        self.config.save(**changes)
+                        self._sync_obs_scenes()
+                    activate = str(body.get('activate') or '').strip()
+                    if activate:
+                        setter = getattr(r.obs, 'set_current_scene', None)
+                        if setter and not getattr(r.obs, 'external_recording', False):
+                            try:
+                                setter(activate)
+                            except Exception:
+                                pass
+                    return {'ok': True, 'setup': getattr(r.obs, 'setup_info', None)}
+                raise ValueError('Acción de escena en OBS desconocida')
             elif name == 'connect/video':
                 if not self.config.values['complete']:
                     raise ValueError('Completa la configuración inicial primero')
@@ -249,7 +403,7 @@ class ConnectRuntime(Runtime):
                 r.mode = 'armed' if r.auto else 'idle'
             elif name == 'connect/complete':
                 if not (self.forza_confirmed or self.iracing_confirmed or self.config.values['complete']):
-                    raise ValueError('Primero confirma la conexión con Forza')
+                    raise ValueError('Primero confirma la conexión con tu simulador')
                 only = body.get('telemetryOnly') is True
                 if not only and not (r.obs.enabled and r.obs.ws is not None):
                     raise ValueError('Conecta OBS o elige grabar solo telemetría')

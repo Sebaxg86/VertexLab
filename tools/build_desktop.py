@@ -24,7 +24,8 @@ if python_license.exists():
 command = [sys.executable, '-m', 'PyInstaller', '--noconfirm', '--windowed', '--onedir',
            '--name', 'VertexConnect', '--icon', str(ROOT/'public/vertexlab.ico'), '--distpath', str(ROOT/'dist'),
            '--workpath', str(ROOT/'build'), '--specpath', str(ROOT/'build'),
-           '--collect-all', 'webview', '--collect-all', 'pystray', '--hidden-import', 'pystray._win32',
+           '--collect-all', 'webview', '--collect-all', 'pystray', '--collect-submodules', 'sims',
+           '--hidden-import', 'pystray._win32',
            '--add-data', f'{licenses}:licenses']
 for name in ['public', 'cars.json', 'car-brands.json', 'THIRD_PARTY_NOTICES.md']:
     command += ['--add-data', f'{ROOT/name}:.'] if name != 'public' else ['--add-data', f'{ROOT/name}:public']

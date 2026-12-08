@@ -56,7 +56,8 @@ class ConnectConfig:
                            telemetryOnly=False, auto=True, obsSecret='',
                            dataPath=str(resolved_default),
                            simSource='auto', iracingTelemetryDir='',
-                           iracingReplayDir='', reconcileIbt=True)
+                           iracingReplayDir='', reconcileIbt=True,
+                           obsSceneIracing='', obsSceneFh6='')
         if self.path.exists():
             saved = json.loads(self.path.read_text(encoding='utf-8'))
             if saved.get('version') != 1:
