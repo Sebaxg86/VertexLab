@@ -79,6 +79,52 @@
       ? {context, gear: previous.gear, pendingSince}
       : {context, gear, pendingSince: null};
   }
+  function steeringDegrees(sample) {
+    if (finite(sample?.steeringWheelAngle)) {
+      const degrees = -sample.steeringWheelAngle * (180 / Math.PI);
+      return {degrees: degrees === 0 ? 0 : degrees, exact: true};
+    }
+    if (finite(sample?.steer)) {
+      const degrees = Math.max(-1, Math.min(1, sample.steer / 127)) * 135;
+      return {degrees: degrees === 0 ? 0 : degrees, exact: false};
+    }
+    return {degrees: null, exact: false};
+  }
+  function formatSteeringDegrees(degrees) {
+    if (!finite(degrees)) return 'Sin datos';
+    const rounded = Math.round(degrees);
+    if (rounded === 0) return '0°';
+    return `${rounded < 0 ? 'Izq.' : 'Der.'} ${Math.abs(rounded)}°`;
+  }
+  function inputTraceWindow(rows, timeKey, endTime, span=6) {
+    const windowSpan = finite(span) && span > 0 ? span : 6;
+    if (!Array.isArray(rows) || !rows.length || !finite(endTime)) {
+      return {start: 0, end: windowSpan, points: []};
+    }
+    const start = endTime - windowSpan;
+    // Find first index with t >= start
+    let lo = 0, hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const v = rows[mid]?.[timeKey];
+      if (!finite(v) || v < start) lo = mid + 1; else hi = mid;
+    }
+    let from = lo;
+    // Include one leading anchor point right before the window start for smooth edge entry.
+    if (from > 0) {
+      const prev = rows[from - 1], cur = rows[from];
+      const pt = prev?.[timeKey];
+      if (finite(pt) && start - pt <= 1.0 && !cur?.gap && !cur?.breakBefore) from -= 1;
+    }
+    // Find last index with t <= endTime
+    lo = from; hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const v = rows[mid]?.[timeKey];
+      if (finite(v) && v <= endTime) lo = mid + 1; else hi = mid;
+    }
+    return {start, end: endTime, points: rows.slice(from, lo)};
+  }
   function gPointOffset(lateral, longitudinal, radius=55) {
     // Inertia ("ball") convention used by Forza HUD, F1 TV & real dashes:
     // right turn (+lateral) pushes left (-x); braking (-longitudinal) pushes forward/up (-y).
@@ -87,6 +133,6 @@
     const scale = Math.max(2, Math.hypot(lat, lon));
     return {x: -lat/scale*radius, y: lon/scale*radius};
   }
-  root.RaceInstruments = {values,duration,rpmReference,shiftProgress,revLights,revSweep,gearDisplay,gPointOffset};
+  root.RaceInstruments = {values,steeringDegrees,formatSteeringDegrees,inputTraceWindow,duration,rpmReference,shiftProgress,revLights,revSweep,gearDisplay,gPointOffset};
   if (typeof module !== 'undefined') module.exports = root.RaceInstruments;
 })(globalThis);

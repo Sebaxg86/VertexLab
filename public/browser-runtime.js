@@ -311,7 +311,7 @@
       const sample=samples[lo];
       if(sample&&typeof drawInstruments==='function'){
         liveSampleMemory=sample;
-        drawInstruments(sample);
+        drawInstruments(sample,{rows:samples,timeKey:'t',endTime:elapsed,span:6});
         $('instant-source').textContent='Demo en tiempo real';
         $('instant-note').textContent='2022 Toyota GR86 · Telemetría grabada';
       }

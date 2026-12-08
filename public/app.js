@@ -6,7 +6,7 @@ let last = 0, zoom = 1, pan = [0, 0], drag = null, objectUrl = null, hasVideo = 
 let latest = null, revision = null, pendingSeek = null, chartDragging = false, lastStateError = null;
 let liveHistory = [], lastLiveStamp = null, legendKey = null, toastTimer;
 let chartRange = null, liveChartSpan = 20, liveChartOffset = 0;
-let sessionRpmPeak = 0, liveRpmPeak = 0, liveRpmCar = null;
+let sessionRpmPeak = 0, sessionHasClutch = false, liveRpmPeak = 0, liveRpmCar = null;
 let shiftMemory = {key:null,active:false};
 let revSweepState=null, gearDisplayState=null;
 const revMotion=matchMedia('(prefers-reduced-motion: reduce)');
@@ -166,6 +166,7 @@ async function loadSession(id) {
   clearAnalysisHover();preferredMapLap=null;expandedMetric=null;setMetricLayout();
   setViewLayout(false);history.replaceState(null,'','#session/'+id);
   sessionRpmPeak = session.laps.reduce((peak,lap)=>lap.rows.reduce((max,row)=>Number.isFinite(row.rpm)?Math.max(max,row.rpm):max,peak),0);
+  sessionHasClutch = session.laps.some(lap => lap.rows.some(row => Number.isFinite(row.clutch)));
   scaleCache.clear(); chartRange = null; legendKey = null; $('telemetry-scroll').scrollTop = 0;
   selected = new Set(session.laps.map(lap => lap.id));
   reference = session.laps[0]?.id ?? null;
@@ -334,7 +335,7 @@ function paint() {
   if(homeActive)return;
   const renderStarted=performance.now();
   if(!session){drawInstruments((liveConnection().online||globalThis.VertexBrowser?.liveDemoActive?.())?liveSampleMemory:null);return;}
-  frameRects=new Map(['map','telemetry-scroll',...metricDefs.map((m,i)=>i?'chart-'+m.key:'charts')].map(id=>[id,$(id).getBoundingClientRect()]));
+  frameRects=new Map(['map','telemetry-scroll','input-trace',...metricDefs.map((m,i)=>i?'chart-'+m.key:'charts')].map(id=>[id,$(id).getBoundingClientRect()]));
   const laps=analysisSeries();
   const sample=observedSample();
   if (playing && sample && chartRange) {
@@ -414,7 +415,94 @@ function renderLapSummary(){
     item.append(label,time,delta);list.append(item);
   }
 }
-function drawInstruments(sample) {
+function drawInputTrace(traceSource, hasClutch) {
+  const element = $('input-trace');
+  if (!element) return;
+  const rect = frameRects?.get('input-trace') || element.getBoundingClientRect();
+  if (rect.width < 4 || rect.height < 4) return;
+  const [ctx, w, h] = canvas('input-trace');
+  const padX = 4, padTop = 6, padBottom = 6;
+  const plotW = Math.max(1, w - padX * 2), plotH = Math.max(1, h - padTop - padBottom);
+  // Subtle iRacing-style horizontal reference lines (0%, 25%, 50%, 75%, 100%)
+  ctx.lineWidth = 1;
+  for (const pct of [0, 25, 50, 75, 100]) {
+    const y = Math.round(padTop + (1 - pct / 100) * plotH) + 0.5;
+    const edge = pct === 0 || pct === 100;
+    ctx.strokeStyle = edge ? 'rgba(255,255,255,0.12)' : pct === 50 ? 'rgba(255,255,255,0.09)' : 'rgba(255,255,255,0.05)';
+    ctx.setLineDash(edge ? [] : [3, 3]);
+    ctx.beginPath(); ctx.moveTo(padX, y); ctx.lineTo(w - padX, y); ctx.stroke();
+  }
+  ctx.setLineDash([2, 4]);
+  ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+  const span = traceSource?.span || 6;
+  for (let sec = 2; sec < span; sec += 2) {
+    const x = Math.round(padX + (sec / span) * plotW) + 0.5;
+    ctx.beginPath(); ctx.moveTo(x, padTop); ctx.lineTo(x, h - padBottom); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  const timeKey = traceSource?.timeKey || 't';
+  const win = RaceInstruments.inputTraceWindow(traceSource?.rows || [], timeKey, traceSource?.endTime, span);
+  if (!win.points.length) return;
+  const xOf = ts => padX + ((ts - win.start) / span) * plotW;
+  const yOf = val => padTop + (1 - Math.max(0, Math.min(100, val)) / 100) * plotH;
+  const drawSeries = (key, color, fillRgba, lineWidth) => {
+    const segments = [];
+    let current = [], prevT = null;
+    for (const row of win.points) {
+      const ts = row?.[timeKey], val = row?.[key];
+      const broken = !Number.isFinite(ts) || !Number.isFinite(val) || row.gap || row.breakBefore || (prevT !== null && ts - prevT > 1.0);
+      if (broken) {
+        if (current.length) segments.push(current);
+        current = [];
+        prevT = null;
+        if (!Number.isFinite(ts) || !Number.isFinite(val)) continue;
+      }
+      current.push([xOf(ts), yOf(val)]);
+      prevT = ts;
+    }
+    if (current.length) segments.push(current);
+    if (!segments.length) return;
+    ctx.save();
+    ctx.beginPath(); ctx.rect(padX, padTop - 2, plotW + 1, plotH + 4); ctx.clip();
+    if (fillRgba) {
+      const grad = ctx.createLinearGradient(0, padTop, 0, padTop + plotH);
+      grad.addColorStop(0, fillRgba);
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      for (const seg of segments) {
+        if (seg.length < 2) continue;
+        ctx.beginPath();
+        ctx.moveTo(seg[0][0], padTop + plotH);
+        for (const pt of seg) ctx.lineTo(pt[0], pt[1]);
+        ctx.lineTo(seg.at(-1)[0], padTop + plotH);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    for (const seg of segments) {
+      ctx.moveTo(seg[0][0], seg[0][1]);
+      for (let i = 1; i < seg.length; i++) ctx.lineTo(seg[i][0], seg[i][1]);
+    }
+    ctx.stroke();
+    const tip = segments.at(-1)?.at(-1);
+    if (tip) {
+      ctx.fillStyle = color;
+      ctx.beginPath(); ctx.arc(Math.min(w - padX, tip[0]), tip[1], 2.2, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  };
+  if (hasClutch && win.points.some(r => Number.isFinite(r?.clutch) && r.clutch > 0.5)) {
+    drawSeries('clutch', '#3b9eff', null, 1.4);
+  }
+  drawSeries('brake', '#ff4657', 'rgba(255,70,87,0.13)', 1.9);
+  drawSeries('throttle', '#4be38f', 'rgba(75,227,143,0.11)', 1.9);
+}
+function drawInstruments(sample, traceOverride=null) {
   const observedLap=allMode?sample?.lapId:reference;
   if(session&&observedLap!==undefined&&observedLap!==null&&$('reference').value!==String(observedLap))$('reference').value=String(observedLap);
   $('reference').disabled=!session;
@@ -451,15 +539,27 @@ function drawInstruments(sample) {
   textValue('instant-source',session ? 'Sesión · ' + t.toFixed(2) + ' s' : sample ? 'LIVE' : 'En espera');
   const missing = measured.steer === null || measured.lateral === null || measured.longitudinal === null || measured.tires.some(tire => tire.temp === null || tire.slip === null);
   textValue('instant-note',missing ? session ? 'Estos datos no se guardaban en sesiones anteriores.' : 'Esperando datos de conducción' : 'Valores del instante observado');
-  $('steering-icon').classList.toggle('no-reading', measured.steer === null);
-  $('steering-wheel').style.transform = `rotate(${(measured.steer ?? 0)*135}deg)`;
-  textValue('steering-value',measured.steer === null ? 'Sin datos' : Math.abs(measured.steer)<.01 ? 'Centrado · 0%' : `${measured.steer<0?'Izq.':'Der.'} · ${Math.round(Math.abs(measured.steer)*100)}%`);
-  $('steering-icon').setAttribute('aria-label', 'Entrada de dirección: ' + $('steering-value').textContent + '. El giro del icono es ilustrativo.');
-  for (const key of ['throttle','brake']) {
+  const steering = RaceInstruments.steeringDegrees(sample);
+  $('steering-icon').classList.toggle('no-reading', steering.degrees === null);
+  $('steering-wheel').style.transform = `rotate(${steering.degrees ?? 0}deg)`;
+  const steerLabel = RaceInstruments.formatSteeringDegrees(steering.degrees);
+  textValue('steering-value', steerLabel);
+  $('steering-icon').setAttribute('aria-label', `Dirección: ${steerLabel}${steering.exact ? ' (ángulo real del volante)' : ''}`);
+  $('steering-icon').setAttribute('title', steering.exact ? 'Ángulo real del volante en grados' : 'Ángulo estimado del volante en grados');
+  const hasClutch = session
+    ? sessionHasClutch
+    : (Number.isFinite(sample?.clutch) || liveHistory.some(row => Number.isFinite(row?.clutch)));
+  $('pedal-clutch-col').hidden = !hasClutch;
+  for (const key of (hasClutch ? ['clutch','brake','throttle'] : ['brake','throttle'])) {
     const value = sample?.[key];
-    $('instant-'+key).style.transform = `scaleX(${Number.isFinite(value)?Math.max(0,Math.min(1,value/100)):0})`;
-    $('instant-'+key+'-value').textContent = Number.isFinite(value) ? value.toFixed(0)+'%' : '—';
+    $('instant-'+key).style.transform = `scaleY(${Number.isFinite(value)?Math.max(0,Math.min(1,value/100)):0})`;
+    textValue('instant-'+key+'-value', Number.isFinite(value) ? value.toFixed(0)+'%' : '—');
   }
+  const traceSource = traceOverride || (session
+    ? {rows: allMode ? allRows : (session.laps.find(lap => lap.id === reference)?.rows || []), timeKey: 't', endTime: t, span: 6}
+    : sample ? {rows: liveHistory, timeKey: 'liveTime', endTime: liveHistory.at(-1)?.liveTime ?? null, span: 6}
+      : {rows: [], timeKey: 'liveTime', endTime: null, span: 6});
+  drawInputTrace(traceSource, hasClutch);
   textValue('g-lateral',measured.lateral === null ? '—' : measured.lateral.toFixed(2)+' G');
   textValue('g-longitudinal',measured.longitudinal === null ? '—' : measured.longitudinal.toFixed(2)+' G');
   textValue('g-total',measured.total === null ? 'Sin datos' : measured.total.toFixed(2)+' G');
@@ -657,7 +757,7 @@ function live(state) {
   const packet = state.packet;
   if(packet?.active && Number.isFinite(packet.rpm)) {
     const carKey = packet.sim && packet.sim !== 'fh6' ? `${packet.sim}:${packet.carId ?? packet.carName ?? ''}` : packet.carOrdinal;
-    if(carKey!==liveRpmCar){liveRpmCar=carKey;liveRpmPeak=0;}
+    if(carKey!==liveRpmCar){liveRpmCar=carKey;liveRpmPeak=0;liveHistory=[];}
     liveRpmPeak=Math.max(liveRpmPeak,packet.rpm);
   }
   if (packet && packet.timestamp !== lastLiveStamp) {
@@ -683,5 +783,5 @@ const resizeObserver = new ResizeObserver(() => requestAnimationFrame(draw));
 setupAnalysisUI();setupPortableUI();setupLapScrollArrow();setupLapTimeline();setupRacingUI();setupViewUI();setupAnalysisInteractions();setupHome();
 globalThis.VertexBrowser?.setup();
 openHome();
-resizeObserver.observe($('map')); resizeObserver.observe($('telemetry-scroll'));
+resizeObserver.observe($('map')); resizeObserver.observe($('telemetry-scroll')); resizeObserver.observe($('input-trace'));
 draw();

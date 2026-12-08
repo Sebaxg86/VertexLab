@@ -75,3 +75,48 @@ test('iRacing real shift-light window stays off below firstRpm and blinks blue o
   assert.equal(revLights(7180/7500,4,190,true,false,0.97).shift,true);
   assert.equal(revLights(7100/7500,4,190,true,false,0.90).shift,false);
 });
+
+test('steeringDegrees converts iRacing radians to real degrees and falls back cleanly for FH6',()=>{
+  const {steeringDegrees,formatSteeringDegrees}=require('../public/instruments.js');
+  const left=steeringDegrees({steeringWheelAngle:Math.PI/2,steer:-20});
+  assert.equal(left.exact,true);
+  assert.ok(Math.abs(left.degrees-(-90))<1e-9);
+  assert.equal(formatSteeringDegrees(left.degrees),'Izq. 90°');
+
+  const right=steeringDegrees({steeringWheelAngle:-Math.PI/4});
+  assert.equal(right.exact,true);
+  assert.ok(Math.abs(right.degrees-45)<1e-9);
+  assert.equal(formatSteeringDegrees(right.degrees),'Der. 45°');
+
+  const center=steeringDegrees({steeringWheelAngle:0.002});
+  assert.equal(formatSteeringDegrees(center.degrees),'0°');
+
+  const fh6=steeringDegrees({steer:-127});
+  assert.equal(fh6.exact,false);
+  assert.equal(fh6.degrees,-135);
+  assert.equal(formatSteeringDegrees(fh6.degrees),'Izq. 135°');
+
+  const missing=steeringDegrees({});
+  assert.equal(missing.degrees,null);
+  assert.equal(formatSteeringDegrees(missing.degrees),'Sin datos');
+});
+
+test('inputTraceWindow slices the trailing time window with a continuous leading anchor',()=>{
+  const {inputTraceWindow}=require('../public/instruments.js');
+  const rows=Array.from({length:21},(_,i)=>({t:i*0.5,throttle:i*5,brake:0}));
+  const win=inputTraceWindow(rows,'t',8.25,6);
+  assert.equal(win.start,2.25);
+  assert.equal(win.end,8.25);
+  // Leading anchor at t=2.0 (0.25s before start) through t=8.0
+  assert.equal(win.points[0].t,2.0);
+  assert.equal(win.points.at(-1).t,8.0);
+
+  // Do not pull leading anchor across a breakBefore boundary
+  const broken=rows.map(r=>r.t===2.5?{...r,breakBefore:true}:r);
+  const winBroken=inputTraceWindow(broken,'t',8.25,6);
+  assert.equal(winBroken.points[0].t,2.5);
+
+  // Empty and non-finite inputs stay safe
+  assert.deepEqual(inputTraceWindow([],'t',5,6).points,[]);
+  assert.deepEqual(inputTraceWindow(rows,'t',NaN,6).points,[]);
+});
