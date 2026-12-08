@@ -61,6 +61,9 @@ DriverInfo:
  DriverCarIdx: 3
  DriverUserID: 99999
  DriverCarRedLine: 9250.000
+ DriverCarSLFirstRPM: 7500.000
+ DriverCarSLShiftRPM: 8700.000
+ DriverCarSLLastRPM: 8950.000
  DriverCarSLBlinkRPM: 9150.000
  Drivers:
  - CarIdx: 0
@@ -91,6 +94,7 @@ STANDARD_VARS = (
     ('VelocityX', VAR_TYPE_FLOAT, 1, False, 'm/s', 'X velocity'),
     ('VelocityY', VAR_TYPE_FLOAT, 1, False, 'm/s', 'Y velocity'),
     ('RPM', VAR_TYPE_FLOAT, 1, False, 'revs/min', 'Engine rpm'),
+    ('ShiftIndicatorPct', VAR_TYPE_FLOAT, 1, False, '%', 'DEPRECATED: Shift light percentage 0..1'),
     ('Gear', VAR_TYPE_INT, 1, False, '', '-1=reverse 0=neutral 1..n=current gear'),
     ('Throttle', VAR_TYPE_FLOAT, 1, False, '%', '0=off throttle to 1=full throttle'),
     ('Brake', VAR_TYPE_FLOAT, 1, False, '%', '0=brake released to 1=max pedal force'),

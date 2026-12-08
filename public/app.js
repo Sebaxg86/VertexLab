@@ -432,14 +432,18 @@ function drawInstruments(sample) {
   $('rpm-fill').style.transform = `scaleX(${ratio ?? 0})`;
   textValue('rpm-scale',ratio === null ? 'Sin datos del motor' : `${engine?'Máximo del motor':'Pico medido · referencia visual'} · ${Math.round(maximum).toLocaleString('es-MX')} RPM`);
   $('rev-lights').classList.toggle('no-reading',ratio===null);
+  const shiftLightsMeta = session ? session.meta?.shiftLights : sample?.shiftLights || latest?.packet?.shiftLights || null;
+  const shiftPct = RaceInstruments.shiftProgress(sample, shiftLightsMeta);
   const shiftKey=`${session?session.meta.id:'live:'+liveRpmCar}:${gear}`;
   const keepShift=(!session||playing)&&shiftMemory.key===shiftKey&&shiftMemory.active;
-  revSweepState=RaceInstruments.revSweep(revSweepState,{context:session?session.meta.id+':'+playing:'live:'+liveRpmCar,gear,ratio,animate:!!sample&&(!session||playing)&&!revMotion.matches},performance.now());
+  revSweepState=RaceInstruments.revSweep(revSweepState,{context:session?session.meta.id+':'+playing:'live:'+liveRpmCar,gear,ratio,animate:shiftPct===null&&!!sample&&(!session||playing)&&!revMotion.matches},performance.now());
   $('rev-lights').classList.toggle('is-sweeping',revSweepState.active);
-  const lights=RaceInstruments.revLights(revSweepState.ratio,gear,sample?.speed,keepShift&&!revSweepState.active,document.body.classList.contains('live-view'));
+  const lights=RaceInstruments.revLights(revSweepState.ratio,gear,sample?.speed,keepShift&&!revSweepState.active,document.body.classList.contains('live-view'),shiftPct);
   shiftMemory={key:shiftKey,active:lights.shift};
   $('rev-lights').classList.toggle('shift-alert',lights.shift);
-  $('rev-lights').setAttribute('title',`Aviso de cambio estimado al 88% · ${maximum?Math.round(maximum*.88).toLocaleString('es-MX'):'—'} RPM · luces de las orillas al centro`);
+  $('rev-lights').setAttribute('title',shiftPct!==null && shiftLightsMeta?.firstRpm && shiftLightsMeta?.blinkRpm
+    ? `Luces de cambio reales · inicio ${Math.round(shiftLightsMeta.firstRpm).toLocaleString('es-MX')} RPM · cambio ${Math.round(shiftLightsMeta.blinkRpm).toLocaleString('es-MX')} RPM`
+    : `Aviso de cambio estimado al 88% · ${maximum?Math.round(maximum*.88).toLocaleString('es-MX'):'—'} RPM · luces de las orillas al centro`);
   [...$('rev-lights').children].forEach((led,index)=>{led.classList.toggle('lit',lights.lit[index]);led.style.setProperty('--led-strength',lights.levels[index]);});
   $('instant-gear').dataset.highRpm = engine && ratio !== null && ratio>.95 ? 'true' : 'false';
   renderLapSummary();

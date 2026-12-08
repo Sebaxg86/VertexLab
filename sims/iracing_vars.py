@@ -208,6 +208,7 @@ _SESSION_CONSTANT_ROW_KEYS = frozenset({
     'iracingSessionId',
     'iracingSubSessionId',
     'sectors',
+    'shiftLights',
     'originLatLon',
 })
 
@@ -230,7 +231,7 @@ class IracingSampleMapper:
     _NAMES = (
         'SessionTime', 'SessionNum', 'Lap', 'LapCompleted',
         'LapCurrentLapTime', 'LapLastLapTime', 'LapBestLapTime', 'LapDist', 'LapDistPct',
-        'Speed', 'VelocityX', 'VelocityY', 'YawRate', 'RPM', 'Gear', 'Throttle', 'Brake', 'Clutch',
+        'Speed', 'VelocityX', 'VelocityY', 'YawRate', 'RPM', 'ShiftIndicatorPct', 'Gear', 'Throttle', 'Brake', 'Clutch',
         'SteeringWheelAngle', 'SteeringWheelAngleMax',
         'Lat', 'Lon', 'Alt', 'LatAccel', 'LongAccel', 'VertAccel',
         'LFspeed', 'RFspeed', 'LRspeed', 'RRspeed',
@@ -317,6 +318,8 @@ class IracingSampleMapper:
         rpm = _finite_float(self._read(row_bytes, 'RPM'), 0.0)
         rpm = max(0.0, rpm)
         engine_max_rpm = _finite_float(session_info.get('engineMaxRpm'), 0.0)
+        raw_shift_pct = _finite_float(self._read(row_bytes, 'ShiftIndicatorPct'))
+        shift_indicator_pct = round(_clamp(raw_shift_pct, 0.0, 1.0), 4) if raw_shift_pct is not None else None
 
         raw_gear = self._read(row_bytes, 'Gear')
         if not isinstance(raw_gear, int) or isinstance(raw_gear, bool):
@@ -453,8 +456,10 @@ class IracingSampleMapper:
             'iracingSessionId': session_info.get('iracingSessionId'),
             'iracingSubSessionId': session_info.get('iracingSubSessionId'),
             'sectors': session_info.get('sectors') or [],
+            'shiftLights': session_info.get('shiftLights'),
             'rpm': rpm,
             'engineMaxRpm': engine_max_rpm,
+            'shiftIndicatorPct': shift_indicator_pct,
             'gear': gear,
             'gearRaw': raw_gear,
             'steer': steer,

@@ -56,3 +56,22 @@ test('G-meter point follows inertia convention: right turn left, braking up, acc
   const accelerating=gPointOffset(0,1.0,55);
   assert.ok(accelerating.y>0);
 });
+
+test('iRacing real shift-light window stays off below firstRpm and blinks blue only at blinkRpm',()=>{
+  const {shiftProgress,revLights}=require('../public/instruments.js');
+  const curve={firstRpm:6130,shiftRpm:6690,lastRpm:6800,blinkRpm:7210,redlineRpm:7500};
+  const lowPct=shiftProgress({rpm:5800},curve);
+  assert.equal(lowPct,0);
+  const lowLights=revLights(5800/7500,4,150,false,false,lowPct);
+  assert.equal(lowLights.shift,false);
+  assert.ok(lowLights.lit.every(v=>!v));
+  const midPct=shiftProgress({rpm:6670,shiftIndicatorPct:0.495},curve);
+  const midLights=revLights(6670/7500,4,170,false,false,midPct);
+  assert.equal(midLights.shift,false);
+  assert.equal(midLights.lit.filter(Boolean).length,8);
+  const blinkLights=revLights(7210/7500,4,190,false,false,1.0);
+  assert.equal(blinkLights.shift,true);
+  assert.ok(blinkLights.lit.every(Boolean));
+  assert.equal(revLights(7180/7500,4,190,true,false,0.97).shift,true);
+  assert.equal(revLights(7100/7500,4,190,true,false,0.90).shift,false);
+});

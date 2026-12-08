@@ -25,6 +25,7 @@ PORTABLE_MULTI_SIM_META_KEYS = frozenset({
     'sessionType',
     'telemetrySource',
     'sectors',
+    'shiftLights',
     'incidents',
     'originLatLon',
     'iracingSessionId',

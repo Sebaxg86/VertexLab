@@ -63,7 +63,7 @@ async function writeComponentPackage(parts, overrides, view, zip, hash, destinat
  const metadataKeys=['id','name','created','ended','duration','offset','version',
   'carOrdinal','carClass','carPI','automatic','events','syncSegments','syncState','featured',
   'sim','carId','carName','trackId','trackName','trackConfig','trackLengthM','sessionType',
-  'telemetrySource','sectors','incidents','originLatLon','iracingSessionId','iracingSubSessionId',
+  'telemetrySource','sectors','shiftLights','incidents','originLatLon','iracingSessionId','iracingSubSessionId',
   'iracingSessionNum','replays'];
  const meta={};
  for(const key of metadataKeys){

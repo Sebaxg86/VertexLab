@@ -193,12 +193,23 @@ def extract_session_info(yaml_data):
     player_driver = player_driver or {}
 
     redline = _as_float(driver_info.get('DriverCarRedLine'))
-    blink_rpm = _as_float(driver_info.get('DriverCarSLBlinkRPM'))
+    first_rpm = _as_float(driver_info.get('DriverCarSLFirstRPM'))
+    shift_rpm = _as_float(driver_info.get('DriverCarSLShiftRPM'))
     last_rpm = _as_float(driver_info.get('DriverCarSLLastRPM'))
+    blink_rpm = _as_float(driver_info.get('DriverCarSLBlinkRPM'))
     engine_max_rpm = next(
-        (rpm for rpm in (blink_rpm, redline, last_rpm) if rpm is not None and rpm > 0),
+        (rpm for rpm in (redline, blink_rpm, last_rpm) if rpm is not None and rpm > 0),
         None,
     )
+    shift_lights = None
+    if first_rpm and blink_rpm and blink_rpm > first_rpm:
+        shift_lights = {
+            'firstRpm': round(first_rpm, 1),
+            'shiftRpm': round(shift_rpm, 1) if shift_rpm else None,
+            'lastRpm': round(last_rpm, 1) if last_rpm else None,
+            'blinkRpm': round(blink_rpm, 1),
+            'redlineRpm': round(redline, 1) if redline else None,
+        }
 
     sectors = []
     raw_sectors = split_info.get('Sectors') if isinstance(split_info.get('Sectors'), list) else []
@@ -245,6 +256,7 @@ def extract_session_info(yaml_data):
         'carClassId': _as_int(player_driver.get('CarClassID')),
         'driverName': _clean_str(player_driver.get('UserName')),
         'engineMaxRpm': engine_max_rpm,
+        'shiftLights': shift_lights,
         'sectors': sectors,
         'sessions': sessions,
     }

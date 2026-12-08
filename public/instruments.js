@@ -21,7 +21,30 @@
     const maximum = engine ? sample.engineMaxRpm : finite(observedPeak) && observedPeak>0 ? observedPeak : null;
     return {maximum,engine,ratio:maximum && finite(sample?.rpm) ? Math.max(0,Math.min(1,sample.rpm/maximum)) : null};
   }
-  function revLights(ratio, gear, speed, wasShifting=false, live=false) {
+  function shiftProgress(sample, shiftLights=null) {
+    if (finite(sample?.shiftIndicatorPct)) return Math.max(0, Math.min(1, sample.shiftIndicatorPct));
+    const first = shiftLights?.firstRpm, blink = shiftLights?.blinkRpm;
+    if (finite(sample?.rpm) && finite(first) && finite(blink) && blink > first) {
+      return Math.max(0, Math.min(1, (sample.rpm - first) / (blink - first)));
+    }
+    return null;
+  }
+  function revLights(ratio, gear, speed, wasShifting=false, live=false, shiftPct=null) {
+    if (finite(shiftPct)) {
+      const pct = Math.max(0, Math.min(1, shiftPct));
+      // Real shift-light window (e.g. iRacing ShiftIndicatorPct 0..1):
+      // off below firstRpm, fills symmetrically green->amber->red across 0..0.99,
+      // and flashes blue at blinkRpm (>=0.99, releasing below 0.96).
+      const shift = pct >= (wasShifting ? .96 : .99) && gear > 0 && speed > 15;
+      const levels = Array.from({length:16}, (_, i) => {
+        if (shift) return 1;
+        if (pct <= 0) return 0;
+        const pair = Math.min(i, 15 - i);
+        const progress = (pct / .99) * 8;
+        return Math.max(0, Math.min(1, progress - pair));
+      });
+      return {shift, levels, lit: levels.map(level => level > 0)};
+    }
     const valid = finite(ratio);
     // The reported engine maximum can exceed the full-throttle limiter.
     // Enter at 88%; release below 86% to avoid flickering around the threshold.
@@ -64,6 +87,6 @@
     const scale = Math.max(2, Math.hypot(lat, lon));
     return {x: -lat/scale*radius, y: lon/scale*radius};
   }
-  root.RaceInstruments = {values,duration,rpmReference,revLights,revSweep,gearDisplay,gPointOffset};
+  root.RaceInstruments = {values,duration,rpmReference,shiftProgress,revLights,revSweep,gearDisplay,gPointOffset};
   if (typeof module !== 'undefined') module.exports = root.RaceInstruments;
 })(globalThis);

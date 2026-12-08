@@ -189,6 +189,7 @@ def _build_ibt_session_meta(ibt, rows, projector_origin=None):
         'sessionType': session_type,
         'telemetrySource': 'ibt',
         'sectors': info.get('sectors') or [],
+        'shiftLights': info.get('shiftLights'),
         'incidents': incidents,
         'originLatLon': origin,
         'iracingSessionId': info.get('iracingSessionId'),
@@ -349,7 +350,7 @@ def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=Tr
         built = _build_ibt_session_meta(ibts[-1], rows, projector_origin=projector.origin)
         for key in (
             'carId', 'carName', 'trackId', 'trackName', 'trackConfig', 'trackLengthM',
-            'sessionType', 'sectors', 'incidents', 'originLatLon', 'iracingSessionId',
+            'sessionType', 'sectors', 'shiftLights', 'incidents', 'originLatLon', 'iracingSessionId',
             'iracingSubSessionId', 'iracingSessionNum',
         ):
             if built.get(key) is not None:
@@ -427,6 +428,8 @@ def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=Tr
             updated[meta_key] = last_info[info_key]
     if last_info.get('sectors'):
         updated['sectors'] = last_info['sectors']
+    if last_info.get('shiftLights'):
+        updated['shiftLights'] = last_info['shiftLights']
     incidents = max((r['incidents'] for r in reconciled if isinstance(r.get('incidents'), int)), default=None)
     if incidents is not None:
         updated['incidents'] = incidents

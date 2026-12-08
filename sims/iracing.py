@@ -101,6 +101,7 @@ class IracingAdapter:
             sessionType=row.get('sessionType'),
             telemetrySource='irsdk-shm',
             sectors=row.get('sectors') or [],
+            shiftLights=row.get('shiftLights'),
             incidents=row.get('incidents'),
             originLatLon=row.get('originLatLon'),
             iracingSessionId=row.get('iracingSessionId'),
@@ -130,6 +131,9 @@ class IracingAdapter:
                 changed = True
         if row.get('sectors') and not meta.get('sectors'):
             meta['sectors'] = row['sectors']
+            changed = True
+        if row.get('shiftLights') and not meta.get('shiftLights'):
+            meta['shiftLights'] = row['shiftLights']
             changed = True
         inc = row.get('incidents')
         if isinstance(inc, int) and (meta.get('incidents') is None or inc > meta['incidents']):

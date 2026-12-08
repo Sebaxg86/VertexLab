@@ -28,7 +28,11 @@ class IracingYamlTests(unittest.TestCase):
         self.assertEqual(info['carClassName'], 'GT3')
         self.assertEqual(info['driverName'], 'Luis: Coach Torreón')
         self.assertEqual(parsed['DriverInfo']['Drivers'][1]['CarNumber'], '024')
-        self.assertAlmostEqual(info['engineMaxRpm'], 9150.0)
+        self.assertAlmostEqual(info['engineMaxRpm'], 9250.0)
+        self.assertEqual(
+            info['shiftLights'],
+            {'firstRpm': 7500.0, 'shiftRpm': 8700.0, 'lastRpm': 8950.0, 'blinkRpm': 9150.0, 'redlineRpm': 9250.0},
+        )
 
         self.assertEqual(
             info['sectors'],
