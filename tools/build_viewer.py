@@ -60,7 +60,7 @@ html = re.sub(r'(src|href)="([^"/?]+\.(?:js|css))"', version_asset, html)
 
 
 (OUT / 'manifest.webmanifest').write_text(json.dumps(dict(id='./', name='VertexLab', short_name='VertexLab',
-    description='Telemetría y video sincronizados de Forza en cualquier pantalla', start_url='./', scope='./',
+    description='Telemetría y video sincronizados de Simracing en cualquier pantalla', start_url='./', scope='./',
     display='standalone', background_color='#08080a', theme_color='#141014', lang='es',
     icons=[dict(src=f'icon-{size}.png',sizes=f'{size}x{size}',type='image/png',purpose=purpose) for size in (192,512) for purpose in ('any','maskable')]),ensure_ascii=False),encoding='utf-8')
 files = sorted(p.name for p in OUT.iterdir() if p.is_file() and p.name != 'sw.js' and not p.name.startswith('.'))

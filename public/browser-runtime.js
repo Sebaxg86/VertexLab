@@ -113,6 +113,17 @@
     if(!catalog)catalog=Promise.all(['cars.json','car-brands.json'].map(async name=>{const response=await fetch(new URL(name,document.baseURI));if(!response.ok)throw Error('No se pudo cargar el catálogo del visor');return response.json();}));
     return catalog;
   }
+  function resolveVehicle(item,cars,brands){
+    const isIr=item?.sim==='iracing';
+    const key=String(item?.carOrdinal??'');
+    const info=isIr?null:cars[key];
+    const rawCar=typeof item?.carName==='string'&&item.carName.trim()&&(!isIr||!item.carName.startsWith('Vehículo #'))?item.carName.trim():null;
+    const carName=typeof info==='string'?info:info?.name||rawCar||item?.name;
+    const objBrand=(item?.brand&&typeof item.brand==='object'&&item.brand.logo)?item.brand:null;
+    const strBrand=typeof item?.brand==='string'&&item.brand.trim()?item.brand.trim():null;
+    const brand=(isIr?null:brands[key])||objBrand||VertexHomeModel.resolveBrandByName(carName,brands)||(strBrand?VertexHomeModel.resolveBrandByName(strBrand,brands):null);
+    return {carName,brand};
+  }
   function get(id){const item=sessions.get(id);if(!item)throw Error('Vuelve a abrir el archivo .vrtx en este dispositivo');return item;}
   function release(item){if(item?.url?.startsWith('blob:'))URL.revokeObjectURL(item.url);if(item)navigator.serviceWorker?.controller?.postMessage({type:'vertex-media-release',id:item.meta.id});chartLayers.clear();mapLayer=null;mapSegments=[];chartSegments.clear();RaceRender.mapData([]);}
   async function open(file,progress,{id:existingId,persist=true,rangeRead=false,forceSave=false}={}){
@@ -133,8 +144,7 @@
         try{
           const result=event.data.result,id=existingId||crypto.randomUUID().replaceAll('-','');
           const meta={...result.meta,id,portableView:result.view,videoPath:result.video?'archivo local':null};
-          const info=cars[String(meta.carOrdinal)],carName=typeof info==='string'?info:info?.name||meta.carName||meta.name;
-          meta.carName=carName;meta.brand=brands[String(meta.carOrdinal)]||meta.brand||VertexHomeModel.resolveBrandByName(carName,brands);
+          Object.assign(meta,resolveVehicle(meta,cars,brands));
           const item={meta,laps:result.laps,file,video:result.video,url:null};
           item.preview=VertexBrowserCore.preview(item.laps,meta);sessions.set(id,item);
           if(persist&&(forceSave||$('library-save')?.checked)){try{const record=await VertexLibrary.save(file,item,progress);saved.set(id,record);}catch(error){sessions.delete(id);reject(error);return;}}
@@ -156,13 +166,7 @@
       const query=new URLSearchParams(path.split('?')[1]);
       let cars={},brands={};
       if(typeof fetch==='function'){try{[cars,brands]=await catalogs();}catch{}}
-      const enrich=item=>{
-        const key=String(item.carOrdinal??''),info=item.sim==='iracing'?null:cars[key];
-        const carName=typeof info==='string'?info:info?.name||item.carName||item.name;
-        const resolvedBrand=(item.brand&&typeof item.brand==='object'&&item.brand.logo)?item.brand:null;
-        const brand=(item.sim==='iracing'?null:brands[key])||resolvedBrand||VertexHomeModel.resolveBrandByName(carName,brands);
-        return {...item,carName,brand};
-      };
+      const enrich=item=>({...item,...resolveVehicle(item,cars,brands)});
       const catalog=new Map([...saved].map(([id,item])=>[id,enrich({...item.meta,preview:item.preview,availability:{local:true,cloud:false}})]));
       for(const [id,item] of sessions)if(item.file||saved.has(id))catalog.set(id,enrich({...item.meta,preview:item.preview,availability:{local:true,cloud:false,temporary:!saved.has(id)}}));
       const cloudItems=(globalThis.VertexCloud?.cachedSessions?.()||[]).map(enrich);
@@ -191,13 +195,12 @@
       const record=saved.get(id);
       if(record.kind==='components'){
         const parts=await VertexLibrary.loadComponents(record);
-        const meta=VertexBrowserCore.metadata(JSON.parse(parts.metaText));
-        Object.assign(meta,record.meta,{id,videoPath:parts.videoFile?'archivo local':null});
+        const parsedMeta=VertexBrowserCore.metadata(JSON.parse(parts.metaText));
+        const meta=globalThis.VertexCloudModel?.mergeDriveMeta
+          ?{...VertexCloudModel.mergeDriveMeta(record.meta,parsedMeta),id,videoPath:parts.videoFile?'archivo local':null}
+          :{...record.meta,...parsedMeta,id,videoPath:parts.videoFile?'archivo local':null};
         const [cars,brands]=await catalogs();
-        const isIr=meta.sim==='iracing';
-        const info=isIr?null:cars[String(meta.carOrdinal)],carName=typeof info==='string'?info:info?.name||meta.carName||meta.name;
-        const objBrand=(meta.brand&&typeof meta.brand==='object'&&meta.brand.logo)?meta.brand:null;
-        meta.carName=carName;meta.brand=(isIr?null:brands[String(meta.carOrdinal)])||objBrand||VertexHomeModel.resolveBrandByName(carName,brands);
+        Object.assign(meta,resolveVehicle(meta,cars,brands));
         const builder=new VertexBrowserCore.LapBuilder();
         for(const line of parts.telemetryText.split('\n')){if(line.trim())builder.push(JSON.parse(line));}
         const laps=builder.finish();
@@ -213,12 +216,9 @@
       }else{
         const cloudItem=(globalThis.VertexCloud?.cachedSessions?.()||[]).find(item=>item.id===id);
         if(cloudItem){
-          const opened=await VertexCloud.openCloudSession(cloudItem,progress=>{const el=document.querySelector('.session-loading-card>span');if(el)el.textContent=progress.phase+' · '+progress.percent+'%';});
           const [cars,brands]=await catalogs();
-          const isIr=opened.meta.sim==='iracing';
-          const info=isIr?null:cars[String(opened.meta.carOrdinal)],carName=typeof info==='string'?info:info?.name||opened.meta.carName||opened.meta.name;
-          const objBrand=(opened.meta.brand&&typeof opened.meta.brand==='object'&&opened.meta.brand.logo)?opened.meta.brand:null;
-          opened.meta.carName=carName;opened.meta.brand=(isIr?null:brands[String(opened.meta.carOrdinal)])||objBrand||VertexHomeModel.resolveBrandByName(carName,brands);
+          const opened=await VertexCloud.openCloudSession(cloudItem,progress=>{const el=document.querySelector('.session-loading-card>span');if(el)el.textContent=progress.phase+' · '+progress.percent+'%';},brands);
+          Object.assign(opened.meta,resolveVehicle(opened.meta,cars,brands));
           sessions.set(id,{meta:opened.meta,laps:opened.laps,file:null,video:null,cloudVideo:opened.cloudVideo,url:null,preview:cloudItem.preview});
         }
       }

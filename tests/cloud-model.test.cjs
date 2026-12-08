@@ -159,3 +159,77 @@ test('cloudRowToLibraryItem preserves iRacing multi-sim fields while defaulting 
  const pageFh=Home.page(merged,0,12,'fh6');
  assert.deepEqual(pageFh.items.map(i=>i.id),[ID_B]);
 });
+
+test('staleCloudPatch heals legacy pre-0.3.0 iRacing rows from Drive meta.json and mergeDriveMeta preserves rich fields',()=>{
+ const staleRow=Cloud.cloudRowToLibraryItem({
+  id:ID_A,
+  sim:'fh6',
+  name:'Offline Testing · Charlotte Motor Speedway · BMW M2 Racing (G87)',
+  car_ordinal:0,
+  car_name:'Vehículo #0',
+  brand:null,
+  track_name:null,
+  track_config:null,
+  session_type:null,
+  created_epoch:1796759736,
+  featured:true,
+  sync_offset:0.25,
+  drive_folder_id:'folder_aaaaaa',
+  drive_meta_file_id:'meta_aaaaaaaa',
+  drive_telemetry_file_id:'tel_aaaaaaaaa'
+ });
+ const driveMeta={
+  id:ID_A,
+  sim:'iracing',
+  name:'Offline Testing · Charlotte Motor Speedway · BMW M2 Racing (G87)',
+  carOrdinal:0,
+  carId:216,
+  carName:'BMW M2 Racing (G87)',
+  trackId:554,
+  trackName:'Charlotte Motor Speedway',
+  trackConfig:'2025 Roval',
+  sessionType:'Offline Testing',
+  telemetrySource:'ibt',
+  incidents:0,
+  created:1796759736,
+  featured:false,
+  offset:0
+ };
+ const patch=Cloud.staleCloudPatch(staleRow,driveMeta,'BMW M');
+ assert.deepEqual(patch,{
+  sim:'iracing',
+  car_name:'BMW M2 Racing (G87)',
+  brand:'BMW M',
+  car_id:216,
+  track_id:554,
+  track_name:'Charlotte Motor Speedway',
+  track_config:'2025 Roval',
+  session_type:'Offline Testing',
+  telemetry_source:'ibt',
+  incidents:0
+ });
+
+ // Once healed, staleCloudPatch returns null (no redundant PATCH)
+ const healedItem=Cloud.cloudRowToLibraryItem({
+  id:ID_A,
+  ...patch,
+  name:staleRow.name,
+  created_epoch:1796759736
+ });
+ assert.equal(Cloud.staleCloudPatch(healedItem,driveMeta,'BMW M'),null);
+
+ // Plain FH6 sessions without track metadata never trigger unnecessary patches
+ const fh6Item=Cloud.cloudRowToLibraryItem({id:ID_B,sim:'fh6',name:'GR86',car_ordinal:3761,car_name:'2022 Toyota GR86',created_epoch:500});
+ assert.equal(Cloud.staleCloudPatch(fh6Item,{id:ID_B,name:'GR86',carOrdinal:3761,created:500}),null);
+
+ // mergeDriveMeta preserves Drive meta.json iRacing fields without losing cloud/featured/offset state
+ const merged=Cloud.mergeDriveMeta(staleRow,driveMeta);
+ assert.equal(merged.sim,'iracing');
+ assert.equal(merged.carName,'BMW M2 Racing (G87)');
+ assert.equal(merged.trackName,'Charlotte Motor Speedway');
+ assert.equal(merged.trackConfig,'2025 Roval');
+ assert.equal(merged.sessionType,'Offline Testing');
+ assert.equal(merged.featured,true);
+ assert.equal(merged.offset,0.25);
+ assert.equal(merged.cloud.driveMetaFileId,'meta_aaaaaaaa');
+});

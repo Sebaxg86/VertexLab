@@ -127,7 +127,55 @@
   return {blocks,ahead};
  }
 
- const api={validSessionId,validDriveId,cloudRowToLibraryItem,mergeLibrary,driveMediaUrl,driveRangeRequest,chunkBounds,playbackBlocks};
+ function cleanCarName(value){
+  if(typeof value!=='string')return null;
+  const trimmed=value.trim();
+  return trimmed&&!trimmed.startsWith('Vehículo #')?trimmed:null;
+ }
+
+ function staleCloudPatch(cloudItem,driveMeta,brandName=null){
+  if(!cloudItem||!driveMeta||typeof driveMeta!=='object')return null;
+  const sim=driveMeta.sim==='iracing'?'iracing':'fh6';
+  const trackName=typeof driveMeta.trackName==='string'&&driveMeta.trackName.trim()?driveMeta.trackName.trim():null;
+  if(sim!=='iracing'&&!trackName)return null;
+  const patch={};
+  if((cloudItem.sim||'fh6')!==sim)patch.sim=sim;
+  const carName=cleanCarName(driveMeta.carName);
+  const currentCar=cleanCarName(cloudItem.carName);
+  if(carName&&!currentCar)patch.car_name=carName;
+  const resolvedBrand=typeof brandName==='string'&&brandName.trim()?brandName.trim():(driveMeta.brand&&typeof driveMeta.brand==='object'&&driveMeta.brand.name?driveMeta.brand.name:typeof driveMeta.brand==='string'&&driveMeta.brand.trim()?driveMeta.brand.trim():null);
+  if(resolvedBrand&&!cloudItem.brand)patch.brand=resolvedBrand;
+  const pairs=[
+   ['carId','car_id'],
+   ['trackId','track_id'],
+   ['trackName','track_name'],
+   ['trackConfig','track_config'],
+   ['sessionType','session_type'],
+   ['telemetrySource','telemetry_source'],
+   ['incidents','incidents']
+  ];
+  for(const [metaKey,colKey] of pairs){
+   const target=driveMeta[metaKey];
+   const current=cloudItem[metaKey];
+   if(target!==undefined&&target!==null&&target!==''&&(current===undefined||current===null||current==='')){
+    patch[colKey]=target;
+   }
+  }
+  return Object.keys(patch).length?patch:null;
+ }
+
+ function mergeDriveMeta(cloudItem,driveMeta){
+  const merged={...(cloudItem||{}),...(driveMeta||{})};
+  if(cloudItem?.id)merged.id=cloudItem.id;
+  merged.sim=(driveMeta?.sim||cloudItem?.sim)==='iracing'?'iracing':'fh6';
+  merged.featured=!!(cloudItem?.featured??driveMeta?.featured);
+  merged.offset=Number(cloudItem?.offset??driveMeta?.offset)||0;
+  merged.availability=cloudItem?.availability||{local:true,cloud:true};
+  merged.cloud=cloudItem?.cloud||null;
+  return merged;
+ }
+
+ const api={validSessionId,validDriveId,cloudRowToLibraryItem,mergeLibrary,driveMediaUrl,driveRangeRequest,chunkBounds,playbackBlocks,staleCloudPatch,mergeDriveMeta};
  root.VertexCloudModel=api;
  if(typeof module!=='undefined')module.exports=api;
 })(globalThis);

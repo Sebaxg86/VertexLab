@@ -218,17 +218,30 @@
   if('featured' in changes)allowed.featured=!!changes.featured;
   if('sync_offset' in changes&&Number.isFinite(Number(changes.sync_offset)))allowed.sync_offset=Number(changes.sync_offset);
   if('name' in changes&&typeof changes.name==='string')allowed.name=changes.name;
+  if('sim' in changes&&(changes.sim==='iracing'||changes.sim==='fh6'))allowed.sim=changes.sim;
+  for(const key of ['car_name','brand','track_name','track_config','session_type','telemetry_source']){
+   if(key in changes&&(changes[key]===null||typeof changes[key]==='string'))allowed[key]=changes[key];
+  }
+  for(const key of ['car_id','track_id','incidents']){
+   if(key in changes&&(changes[key]===null||Number.isFinite(Number(changes[key]))))allowed[key]=changes[key]===null?null:Number(changes[key]);
+  }
   if(!Object.keys(allowed).length)return null;
   await sbFetch('/rest/v1/cloud_sessions?user_id=eq.'+encodeURIComponent(auth.user.id)+'&id=eq.'+encodeURIComponent(id),{
    method:'PATCH',
    headers:{Prefer:'return=representation'},
    body:JSON.stringify(allowed)
   });
+  const colToItem={
+   featured:'featured',sync_offset:'offset',name:'name',sim:'sim',
+   car_id:'carId',car_name:'carName',brand:'brand',
+   track_id:'trackId',track_name:'trackName',track_config:'trackConfig',
+   session_type:'sessionType',telemetry_source:'telemetrySource',incidents:'incidents'
+  };
   for(const item of cloudSessions){
    if(item.id!==id)continue;
-   if('featured' in allowed)item.featured=allowed.featured;
-   if('sync_offset' in allowed)item.offset=allowed.sync_offset;
-   if('name' in allowed)item.name=allowed.name;
+   for(const [col,prop] of Object.entries(colToItem)){
+    if(col in allowed)item[prop]=allowed[col];
+   }
   }
   emit();
   return allowed;
@@ -457,11 +470,14 @@
   return new Response(stream).text();
  }
 
- async function openCloudSession(item,progress){
+ async function openCloudSession(item,progress,brands=null){
   if(!item?.cloud?.driveMetaFileId||!item?.cloud?.driveTelemetryFileId)throw Error('Metadatos de nube incompletos para esta sesión');
   progress?.({phase:'Cargando sesión desde Google Drive',percent:15});
   const metaBuf=await fetchDriveBytes(item.cloud.driveMetaFileId);
   const meta=VertexBrowserCore.metadata(JSON.parse(new TextDecoder().decode(metaBuf)));
+  const brandHint=brands&&root.VertexHomeModel?.resolveBrandByName?.(meta.carName||meta.name,brands)?.name||null;
+  const healPatch=VertexCloudModel.staleCloudPatch?.(item,meta,brandHint);
+  if(healPatch)updateCloudMetadata(item.id,healPatch).catch(()=>{});
   meta.id=item.id;meta.featured=!!item.featured;meta.offset=Number(item.offset ?? meta.offset)||0;
   meta.availability=item.availability||{local:false,cloud:true};
   meta.cloud=item.cloud;
@@ -518,11 +534,16 @@
    try{
     setProgress('Descargando metadatos',5);
     const metaText=new TextDecoder().decode(await fetchDriveBytes(item.cloud.driveMetaFileId));
+    let driveMeta=null;
+    try{driveMeta=JSON.parse(metaText);}catch{}
+    const healPatch=driveMeta?VertexCloudModel.staleCloudPatch?.(item,driveMeta):null;
+    if(healPatch)updateCloudMetadata(item.id,healPatch).catch(()=>{});
+    const mergedMeta=driveMeta&&VertexCloudModel.mergeDriveMeta?VertexCloudModel.mergeDriveMeta({...item,availability:{local:true,cloud:true}},driveMeta):{...item,availability:{local:true,cloud:true}};
     setProgress('Descargando telemetría',12);
     const telBuf=await fetchDriveBytes(item.cloud.driveTelemetryFileId);
     const telemetryText=item.cloud.telemetryEncoding==='gzip'?await gunzipToText(telBuf):new TextDecoder().decode(telBuf);
     const record=await VertexLibrary.saveComponents(
-     {meta:{...item,availability:{local:true,cloud:true}},preview:item.preview},
+     {meta:mergedMeta,preview:item.preview},
      {
       metaText,
       telemetryText,

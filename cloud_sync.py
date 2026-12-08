@@ -21,6 +21,50 @@ DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder'
 DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file'
 HEX32_RE = re.compile(r'^[0-9a-f]{32}$')
 DRIVE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{8,128}$')
+CLOUD_METADATA_FIELDS = (
+    'featured', 'sync_offset', 'name',
+    'sim', 'car_id', 'car_name', 'brand',
+    'track_id', 'track_name', 'track_config',
+    'session_type', 'telemetry_source', 'incidents',
+)
+
+
+def _clean_car_name(value):
+    if isinstance(value, str):
+        text = value.strip()
+        if text and not text.startswith('Vehículo #'):
+            return text
+    return None
+
+
+def cloud_index_fields(meta, car_name_fn=None, brands=None, brand_resolver=None):
+    """Build multi-sim Supabase cloud_sessions index fields from session metadata."""
+    sim_id = meta.get('sim') or SIM_FH6
+    ordinal = int(meta.get('carOrdinal') or 0)
+    if sim_id == SIM_FH6:
+        resolved_car_name = car_name_fn(ordinal) if car_name_fn else meta.get('carName')
+    else:
+        resolved_car_name = _clean_car_name(meta.get('carName')) or meta.get('name')
+    if brand_resolver:
+        brand_entry = brand_resolver(ordinal, resolved_car_name)
+    else:
+        brand_entry = (brands or {}).get(str(ordinal))
+    brand_name = brand_entry.get('name') if isinstance(brand_entry, dict) else brand_entry
+    return {
+        'sim': sim_id,
+        'car_ordinal': ordinal,
+        'car_id': meta.get('carId'),
+        'car_name': resolved_car_name,
+        'car_class': meta.get('carClass'),
+        'car_pi': meta.get('carPI'),
+        'brand': brand_name,
+        'track_id': meta.get('trackId'),
+        'track_name': meta.get('trackName'),
+        'track_config': meta.get('trackConfig'),
+        'session_type': meta.get('sessionType'),
+        'telemetry_source': meta.get('telemetrySource'),
+        'incidents': meta.get('incidents'),
+    }
 
 
 class CloudError(ValueError):
@@ -545,34 +589,19 @@ class CloudSyncService:
                 progress('Registrando sesión en la nube', 98)
 
             preview = second_lap_preview(telemetry_path, manual=meta.get('automatic') is False)
-            sim_id = portable_meta.get('sim') or SIM_FH6
-            ordinal = int(meta.get('carOrdinal') or 0)
-            if sim_id == SIM_FH6:
-                resolved_car_name = car_name_fn(ordinal) if car_name_fn else meta.get('carName')
-            else:
-                resolved_car_name = portable_meta.get('carName') or meta.get('carName') or portable_meta.get('name')
-            if brand_resolver:
-                brand_entry = brand_resolver(ordinal, resolved_car_name)
-            else:
-                brand_entry = (brands or {}).get(str(ordinal))
-            brand_name = brand_entry.get('name') if isinstance(brand_entry, dict) else brand_entry
+            index_meta = dict(portable_meta)
+            if not index_meta.get('carName') and meta.get('carName'):
+                index_meta['carName'] = meta['carName']
+            if 'carOrdinal' not in index_meta and 'carOrdinal' in meta:
+                index_meta['carOrdinal'] = meta['carOrdinal']
+            index_fields = cloud_index_fields(
+                index_meta, car_name_fn=car_name_fn, brands=brands, brand_resolver=brand_resolver,
+            )
             row = {
                 'user_id': self.user['id'],
                 'id': sid,
-                'sim': sim_id,
                 'name': portable_meta['name'],
-                'car_ordinal': ordinal,
-                'car_id': portable_meta.get('carId'),
-                'car_name': resolved_car_name,
-                'car_class': portable_meta.get('carClass'),
-                'car_pi': portable_meta.get('carPI'),
-                'brand': brand_name,
-                'track_id': portable_meta.get('trackId'),
-                'track_name': portable_meta.get('trackName'),
-                'track_config': portable_meta.get('trackConfig'),
-                'session_type': portable_meta.get('sessionType'),
-                'telemetry_source': portable_meta.get('telemetrySource'),
-                'incidents': portable_meta.get('incidents'),
+                **index_fields,
                 'created_epoch': portable_meta['created'],
                 'ended_epoch': portable_meta.get('ended'),
                 'duration': portable_meta.get('duration'),
@@ -675,7 +704,7 @@ class CloudSyncService:
     def update_cloud_metadata(self, sid, changes):
         if not HEX32_RE.match(sid or ''):
             raise CloudError('ID de sesión inválido')
-        allowed = {k: v for k, v in changes.items() if k in ('featured', 'sync_offset', 'name')}
+        allowed = {k: v for k, v in changes.items() if k in CLOUD_METADATA_FIELDS}
         if not allowed:
             return {'ok': True}
         uid = urllib.parse.quote(str(self.user['id']))

@@ -402,6 +402,119 @@ class DesktopCloudStreamingTests(unittest.TestCase):
             finally:
                 runtime.close()
 
+    def test_refresh_cloud_index_backfills_stale_legacy_iracing_cloud_row(self):
+        from server import Runtime
+
+        transport = FakeCloudTransport()
+        patch_calls = []
+        original_call = transport.__call__
+
+        def tracked(url, method='GET', headers=None, data=None, timeout=30):
+            if '/rest/v1/cloud_sessions' in url and method == 'PATCH':
+                patch_calls.append(json.loads(data.decode('utf-8')))
+            return original_call(url, method=method, headers=headers, data=data, timeout=timeout)
+
+        sid = '68bc23dfc1084d838de5cbfcdfef4c38'
+        with tempfile.TemporaryDirectory() as data_dir, tempfile.TemporaryDirectory() as remote_dir:
+            src = Path(data_dir)
+            local_meta = {
+                'id': sid,
+                'sim': 'iracing',
+                'name': 'Offline Testing · Charlotte Motor Speedway · BMW M2 Racing (G87)',
+                'created': 1796759736.12,
+                'ended': 1796760018.25,
+                'duration': 272.51,
+                'offset': 0.0,
+                'version': 2,
+                'carOrdinal': 0,
+                'carId': 216,
+                'carName': 'BMW M2 Racing (G87)',
+                'trackId': 554,
+                'trackName': 'Charlotte Motor Speedway',
+                'trackConfig': '2025 Roval',
+                'sessionType': 'Offline Testing',
+                'telemetrySource': 'ibt',
+                'incidents': 0,
+                'automatic': True,
+                'featured': False,
+                'syncSegments': [{'tStart': 0.0, 'tEnd': 10.0, 'videoStart': 0.0}],
+            }
+            rows = [
+                {'t': 0.0, 'timestamp': 1000, 'lap': 0, 'x': 0.0, 'z': 0.0, 'speed': 20.0, 'sim': 'iracing'},
+                {'t': 1.0, 'timestamp': 2000, 'lap': 0, 'x': 25.0, 'z': 8.0, 'speed': 35.0, 'sim': 'iracing'},
+            ]
+            (src / f'{sid}.json').write_text(json.dumps(local_meta), encoding='utf-8')
+            (src / f'{sid}.jsonl').write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+
+            # Simulate a pre-0.3.0 upload whose Drive meta.json has iRacing fields,
+            # while the Supabase cloud_sessions row still has sim='fh6' & car_name='Vehículo #0'.
+            meta_fid = transport._new_id('file')
+            tel_fid = transport._new_id('file')
+            transport.files[meta_fid] = {'meta': {'name': 'meta.json'}, 'bytes': json.dumps(local_meta).encode('utf-8')}
+            transport.files[tel_fid] = {
+                'meta': {'name': 'telemetry.jsonl.gz'},
+                'bytes': gzip.compress(('\n'.join(json.dumps(r) for r in rows) + '\n').encode('utf-8')),
+            }
+            transport.rows[sid] = {
+                'user_id': 'user-123',
+                'id': sid,
+                'sim': 'fh6',
+                'name': local_meta['name'],
+                'car_ordinal': 0,
+                'car_id': None,
+                'car_name': 'Vehículo #0',
+                'brand': None,
+                'track_id': None,
+                'track_name': None,
+                'track_config': None,
+                'session_type': None,
+                'telemetry_source': None,
+                'incidents': None,
+                'created_epoch': local_meta['created'],
+                'drive_folder_id': 'dir_00000001',
+                'drive_meta_file_id': meta_fid,
+                'drive_telemetry_file_id': tel_fid,
+                'telemetry_encoding': 'gzip',
+            }
+
+            # 1. On another PC without local copy, read_session ignores stale 'Vehículo #0'
+            remote_rt = Runtime(remote_dir)
+            try:
+                remote_rt.cloud = CloudSyncService('https://demo.supabase.co', 'anon-key', http=tracked)
+                remote_rt.cloud.set_session('user-jwt', {'id': 'user-123'}, dict(transport.profile))
+                remote_rt.cloud_sessions_cache[sid] = dict(transport.rows[sid])
+                opened = remote_rt.read_session(sid)
+                self.assertEqual(opened['meta']['sim'], 'iracing')
+                self.assertEqual(opened['meta']['carName'], 'BMW M2 Racing (G87)')
+                self.assertEqual(opened['meta']['brand']['logo'], 'brand-bmw-m.png')
+            finally:
+                remote_rt.close()
+
+            # 2. On the PC with the local copy, refresh_cloud_index heals Supabase in-place once
+            runtime = Runtime(data_dir)
+            try:
+                runtime.cloud = CloudSyncService('https://demo.supabase.co', 'anon-key', http=tracked)
+                runtime.cloud.set_session('user-jwt', {'id': 'user-123'}, dict(transport.profile))
+                runtime.refresh_cloud_index()
+                self.assertEqual(len(patch_calls), 1)
+                healed = transport.rows[sid]
+                self.assertEqual(healed['sim'], 'iracing')
+                self.assertEqual(healed['car_name'], 'BMW M2 Racing (G87)')
+                self.assertEqual(healed['car_id'], 216)
+                self.assertEqual(healed['brand'], 'BMW M')
+                self.assertEqual(healed['track_id'], 554)
+                self.assertEqual(healed['track_name'], 'Charlotte Motor Speedway')
+                self.assertEqual(healed['track_config'], '2025 Roval')
+                self.assertEqual(healed['session_type'], 'Offline Testing')
+                self.assertEqual(healed['telemetry_source'], 'ibt')
+                self.assertEqual(healed['incidents'], 0)
+
+                # Idempotent: second refresh triggers zero additional PATCH calls
+                runtime.refresh_cloud_index()
+                self.assertEqual(len(patch_calls), 1)
+            finally:
+                runtime.close()
+
 
 if __name__ == '__main__':
     unittest.main()

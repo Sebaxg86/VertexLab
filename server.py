@@ -26,7 +26,7 @@ from sims.iracing_shm import IracingShmSource
 from telemetry import decode, analyze
 from session_preview import second_lap_preview
 from portable import export_session, import_session, import_sessions, MAX_ARCHIVE, MAX_BATCH
-from cloud_sync import CloudSyncService, DriveClient, CloudError
+from cloud_sync import CloudSyncService, DriveClient, CloudError, cloud_index_fields
 
 ROOT = Path(__file__).resolve().parent
 BRANDS = json.loads((ROOT/'car-brands.json').read_text(encoding='utf-8')) if (ROOT/'car-brands.json').exists() else {}
@@ -237,10 +237,19 @@ class Runtime:
                 by_id[sid]['cloud'] = cloud_info
             else:
                 csim = crow.get('sim') or SIM_FH6
+                raw_cloud_car = crow.get('car_name')
+                if csim != SIM_FH6 and isinstance(raw_cloud_car, str) and raw_cloud_car.startswith('Vehículo #'):
+                    raw_cloud_car = None
                 ccar_name = (
-                    crow.get('car_name') or car_name(crow.get('car_ordinal', 0))
+                    raw_cloud_car or car_name(crow.get('car_ordinal', 0))
                     if csim == SIM_FH6
-                    else (crow.get('car_name') or crow.get('name') or 'iRacing')
+                    else (raw_cloud_car or crow.get('name') or 'iRacing')
+                )
+                cbrand_hint = crow.get('brand') if isinstance(crow.get('brand'), str) else None
+                cbrand = (
+                    resolve_brand(crow.get('car_ordinal', 0), ccar_name)
+                    if csim == SIM_FH6
+                    else (resolve_brand(0, ccar_name) or resolve_brand(0, cbrand_hint))
                 )
                 by_id[sid] = dict(
                     id=sid,
@@ -262,7 +271,7 @@ class Runtime:
                     duration=crow.get('duration'),
                     version=crow.get('version', 2),
                     featured=bool(crow.get('featured')),
-                    brand=resolve_brand(crow.get('car_ordinal', 0), ccar_name),
+                    brand=cbrand,
                     preview=crow.get('preview'),
                     availability=dict(local=False, cloud=True),
                     cloud=cloud_info,
@@ -296,13 +305,64 @@ class Runtime:
             availableSims=available_sims,
         )
 
+    def _reconcile_cloud_metadata(self):
+        """Backfill stale cloud_sessions index rows from richer local multi-sim metadata."""
+        if not self.cloud.configured or not self.cloud.user_jwt or not self.cloud_sessions_cache:
+            return 0
+        with self.lock:
+            local_files = list(session_json_files(self.data))
+        reconciled = 0
+        backfill_keys = (
+            'car_id', 'car_name', 'brand',
+            'track_id', 'track_name', 'track_config',
+            'session_type', 'telemetry_source', 'incidents',
+        )
+        for path in local_files:
+            sid = path.stem
+            crow = self.cloud_sessions_cache.get(sid)
+            if not crow:
+                continue
+            try:
+                meta = json.loads(path.read_text(encoding='utf-8'))
+            except Exception:
+                continue
+            expected = cloud_index_fields(meta, car_name_fn=car_name, brands=BRANDS, brand_resolver=resolve_brand)
+            if expected['sim'] == SIM_FH6 and not expected.get('track_name'):
+                continue
+            patch = {}
+            if (crow.get('sim') or SIM_FH6) != expected['sim']:
+                patch['sim'] = expected['sim']
+            for key in backfill_keys:
+                target = expected.get(key)
+                if target is None:
+                    continue
+                current = crow.get(key)
+                is_placeholder = key == 'car_name' and isinstance(current, str) and current.startswith('Vehículo #')
+                if current is None or current == '' or is_placeholder:
+                    patch[key] = target
+            if not patch:
+                continue
+            try:
+                updated = self.cloud.update_cloud_metadata(sid, patch)
+                if isinstance(updated, list) and updated and isinstance(updated[0], dict):
+                    self.cloud_sessions_cache[sid] = updated[0]
+                else:
+                    merged = dict(crow)
+                    merged.update(patch)
+                    self.cloud_sessions_cache[sid] = merged
+                reconciled += 1
+            except Exception:
+                continue
+        return reconciled
+
     def refresh_cloud_index(self):
         if not self.cloud.configured or not self.cloud.user_jwt:
             self.cloud_sessions_cache = {}
             return []
         rows = self.cloud.list_cloud_sessions()
         self.cloud_sessions_cache = {row['id']: row for row in rows if row.get('id')}
-        return rows
+        self._reconcile_cloud_metadata()
+        return list(self.cloud_sessions_cache.values())
 
     def cloud_action(self, action, body):
         with self.cloud_account_lock:
@@ -491,8 +551,12 @@ class Runtime:
             meta['carName'] = crow.get('car_name') or car_name(meta.get('carOrdinal', 0))
             meta['brand'] = resolve_brand(meta.get('carOrdinal', 0), meta['carName'])
         else:
-            meta['carName'] = crow.get('car_name') or meta.get('carName') or meta.get('name') or 'iRacing'
-            meta['brand'] = meta.get('brand') or resolve_brand(meta.get('carOrdinal', 0), meta['carName'])
+            cloud_car = crow.get('car_name')
+            if isinstance(cloud_car, str) and cloud_car.startswith('Vehículo #'):
+                cloud_car = None
+            meta['carName'] = meta.get('carName') or cloud_car or meta.get('name') or 'iRacing'
+            brand_hint = crow.get('brand') if isinstance(crow.get('brand'), str) else None
+            meta['brand'] = meta.get('brand') or resolve_brand(0, meta['carName']) or resolve_brand(0, brand_hint)
         meta['availability'] = dict(local=False, cloud=True)
         meta['cloud'] = self._cloud_info(crow)
         return dict(meta=meta, laps=laps)
