@@ -1,7 +1,9 @@
 'use strict';
 const el=id=>document.getElementById(id);
+const OBS_CHECK_KEYS=['scene','format','encoder','video'];
 let state=null,step=1,furthestStep=1,busy=false,polling=false,obsVerified=false,initialized=false,quickMode=false,activeMode=null;
-let lastSceneSig='';
+let obsChecks={scene:false,format:false,encoder:false,video:false};
+let modalSceneFeedback='';
 
 async function request(name,body){
  const response=await fetch('/api/'+name,body===undefined?{cache:'no-store'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -13,6 +15,9 @@ function error(message){
  el('connection-error').hidden=!message;
  el('connection-error').textContent=message||'';
  el('connection-error').title=message||'';
+}
+function activeUiSim(c){
+ return c?.simSource==='fh6'?'fh6':'iracing';
 }
 function layout(){
  if(activeMode===quickMode)return;
@@ -31,33 +36,6 @@ function layout(){
  }
  el('intro-eyebrow').textContent=quickMode?'CONEXIONES':'PRIMERA CONEXIÓN';
  el('intro-title').textContent=quickMode?'Prepárate para conducir.':'Prepara tu próxima sesión.';
-}
-
-function populateSceneSelect(selectEl,scenes,boundValue,suggestedName){
- const currentVal=boundValue||'';
- const opts=[{value:'',label:'Escena actual de OBS'}];
- const seen=new Set(['']);
- for(const s of scenes){
-  if(!s?.name||seen.has(s.name))continue;
-  seen.add(s.name);
-  const tag=!s.hasCapture?' (sin captura)':s.name===suggestedName?' ★':'';
-  opts.push({value:s.name,label:s.name+tag});
- }
- if(currentVal&&!seen.has(currentVal)){
-  opts.push({value:currentVal,label:currentVal+' (no encontrada)'});
- }
- selectEl.textContent='';
- for(const item of opts){
-  const opt=document.createElement('option');
-  opt.value=item.value;
-  opt.textContent=item.label;
-  selectEl.append(opt);
- }
- selectEl.value=currentVal;
-}
-
-function activeUiSim(c){
- return c?.simSource==='fh6'?'fh6':'iracing';
 }
 
 function renderIracingIni(ini,locked){
@@ -86,52 +64,100 @@ function renderIracingIni(ini,locked){
  badge.hidden=true;
 }
 
-function renderObsAudit(c,only,locked){
- const connected=!!state.obs.connected;
- const setup=state.obs.setup||null;
- const guide=el('obs-guide-offline');
- const audit=el('obs-audit');
- guide.hidden=only||connected;
- audit.hidden=only||!connected||!setup;
- if(audit.hidden)return;
+function setSpecBadge(id,text,tone){
+ const node=el(id);
+ if(!node)return;
+ if(!text){node.hidden=true;node.textContent='';return;}
+ node.hidden=false;
+ node.dataset.tone=tone||'gray';
+ node.textContent=text;
+}
 
+function renderObsChecklist(c,only,locked){
  const simSource=activeUiSim(c);
- const bound={iracing:c.obsSceneIracing||'',fh6:c.obsSceneFh6||''};
- const summary=VertexConnectModel.obsSetupSummary(setup,simSource,bound);
- if(!summary)return;
-
- const outRow=el('obs-output-row');
- outRow.dataset.tone=summary.outputTone;
- el('obs-output-label').textContent=summary.outputLabel;
- el('obs-output-detail').textContent=summary.outputDetail;
- const fixOutBtn=el('fix-obs-output');
- fixOutBtn.hidden=!summary.canQuickFixOutput;
- fixOutBtn.disabled=locked||!!state.obs.externalRecording;
- el('refresh-obs-setup').disabled=locked;
-
- const sceneBox=el('obs-scene-box');
- sceneBox.dataset.tone=summary.sceneTone;
- el('obs-scene-badge').textContent=summary.sceneBadge;
- el('obs-scene-badge').title=summary.sceneDetail;
-
  const isFh6=simSource==='fh6';
- el('obs-scene-iracing-wrap').hidden=isFh6;
- el('obs-scene-fh6-wrap').hidden=!isFh6;
- el('obs-scene-bindings').classList.add('single');
+ const chk=VertexConnectModel.obsChecklistState(obsChecks,OBS_CHECK_KEYS);
+ const btn=el('open-obs-specs');
+ btn.hidden=only;
+ btn.disabled=locked;
 
- const createBtn=el('create-obs-scene');
- createBtn.textContent=isFh6?'+ Crear escena Forza':'+ Crear escena iRacing';
- createBtn.disabled=locked||!!state.obs.externalRecording;
-
- const scenes=Array.isArray(setup.scenes)?setup.scenes:[];
- const sig=JSON.stringify([scenes.map(s=>[s.name,s.hasCapture]),bound,setup.suggestedScenes]);
- if(sig!==lastSceneSig){
-  lastSceneSig=sig;
-  populateSceneSelect(el('obs-scene-iracing'),scenes,bound.iracing,setup.suggestedScenes?.iracing);
-  populateSceneSelect(el('obs-scene-fh6'),scenes,bound.fh6,setup.suggestedScenes?.fh6);
+ if(quickMode){
+  btn.dataset.tone='neutral';
+  el('obs-specs-title').textContent='Guía de escena y ajustes de OBS';
+  el('obs-specs-sub').textContent='Consulta los requisitos recomendados de grabación';
+  el('obs-specs-pill').hidden=true;
+ }else{
+  el('obs-specs-pill').hidden=false;
+  el('obs-specs-pill').textContent=chk.complete?'4 / 4 ✓':`${chk.done} / ${chk.total}`;
+  btn.dataset.tone=chk.complete?'green':(state.obs.connected&&obsVerified?'attention':'pending');
+  el('obs-specs-title').textContent='Requisitos de OBS (escena y grabación)';
+  el('obs-specs-sub').textContent=chk.complete?'Todos los pasos confirmados · ver guía':'Abre y palomea los 4 pasos para continuar';
  }
- el('obs-scene-iracing').disabled=locked||!!state.obs.externalRecording;
- el('obs-scene-fh6').disabled=locked||!!state.obs.externalRecording;
+
+ // Update modal dynamic copy & live read-only hints (if OBS is connected)
+ el('spec-scene-target').textContent=isFh6?'forzahorizon6.exe':'iRacingSim64DX11.exe';
+ el('spec-scene-desc').innerHTML=isFh6
+  ?'Agrega <strong>Captura de juego</strong> en modo ventana específica apuntando a Forza Horizon 6 (y audio de aplicación si deseas sonido limpio).'
+  :'Agrega <strong>Captura de juego</strong> en modo ventana específica apuntando a iRacing (y audio de aplicación si deseas sonido limpio).';
+
+ const setup=state.obs.connected?state.obs.setup:null;
+ if(setup){
+  const checks=Array.isArray(setup.checks)?setup.checks:[];
+  const byId=Object.fromEntries(checks.map(i=>[i.id,i]));
+  const sceneCheck=byId.scene;
+  const fmtCheck=byId.format;
+  const encCheck=byId.encoder;
+  if(sceneCheck){
+   const tone=sceneCheck.status==='ok'?'green':sceneCheck.status==='warn'?'yellow':'red';
+   setSpecBadge('spec-badge-scene',sceneCheck.status==='ok'?`${setup.currentScene||'Escena'} ✓`:sceneCheck.label,tone);
+  }
+  if(fmtCheck){
+   const tone=fmtCheck.status==='ok'?'green':fmtCheck.status==='warn'?'yellow':'red';
+   setSpecBadge('spec-badge-format',fmtCheck.status==='ok'?`${fmtCheck.label} ✓`:fmtCheck.label,tone);
+  }
+  if(encCheck){
+   const tone=encCheck.status==='ok'?'green':encCheck.status==='warn'?'yellow':'red';
+   setSpecBadge('spec-badge-encoder',encCheck.status==='ok'?`${encCheck.label} ✓`:encCheck.label,tone);
+  }
+  const v=setup.video||{};
+  if(v.width&&v.height&&v.fps){
+   const okRes=v.height>=720&&v.fps>=30;
+   setSpecBadge('spec-badge-video',`${v.height}p · ${v.fps} FPS${okRes?' ✓':''}`,okRes?'green':'yellow');
+  }else{
+   setSpecBadge('spec-badge-video','');
+  }
+ }else{
+  for(const id of ['spec-badge-scene','spec-badge-format','spec-badge-encoder','spec-badge-video'])setSpecBadge(id,'');
+ }
+
+ for(const key of OBS_CHECK_KEYS){
+  const input=document.querySelector(`[data-obs-check="${key}"]`);
+  const row=document.querySelector(`[data-check-item="${key}"]`);
+  if(input)input.checked=!!obsChecks[key];
+  if(row)row.classList.toggle('checked',!!obsChecks[key]);
+ }
+
+ el('obs-modal-progress').textContent=quickMode?'GUÍA OBS':(chk.complete?'4 / 4 ✓':`${chk.done} / ${chk.total}`);
+ el('obs-modal-progress').dataset.tone=quickMode?'gray':(chk.complete?'green':'yellow');
+
+ const createBtn=el('modal-create-scene');
+ createBtn.hidden=!(state.obs.connected&&!state.obs.externalRecording);
+ createBtn.disabled=locked;
+ createBtn.textContent=modalSceneFeedback||(isFh6?'+ Crear escena Forza en OBS':'+ Crear escena iRacing en OBS');
+
+ const confirmBtn=el('confirm-obs-modal');
+ if(quickMode){
+  el('obs-modal-note').textContent='Puedes revisar estos ajustes en OBS en cualquier momento.';
+  confirmBtn.disabled=false;
+  confirmBtn.innerHTML='Cerrar <span>✓</span>';
+ }else{
+  const rem=chk.total-chk.done;
+  el('obs-modal-note').textContent=chk.complete
+   ?'Todos los requisitos confirmados. Ya puedes continuar.'
+   :`Marca ${rem===1?'el paso restante':'los '+rem+' pasos restantes'} al verificarlos en OBS.`;
+  confirmBtn.disabled=!chk.complete;
+  confirmBtn.innerHTML=chk.complete?'Listo, confirmar <span>✓</span>':`Faltan ${rem} pasos`;
+ }
 }
 
 function render(){
@@ -170,8 +196,11 @@ function render(){
  for(const input of el('obs-fields').querySelectorAll('input,button'))input.disabled=locked||only;
  for(const id of ['udp-port','apply-port','telemetry-only','data-path','browse-folder','save-folder','auto-record'])el(id).disabled=locked;
  el('obs-state').textContent=only?'Solo telemetría · sin video':externalObs?(state.obs.externalPaused?'OBS tiene una grabación pausada. Detenla en OBS para grabar sesiones automáticamente.':'OBS ya está grabando por tu cuenta. Detenla en OBS para grabar sesiones automáticamente.'):obsVerified&&state.obs.connected?'OBS conectado · listo para grabar':'OBS pendiente de conexión';
- el('obs-next').disabled=locked||(!only&&!(obsVerified&&state.obs.connected));
- renderObsAudit(c,only,locked);
+
+ const chk=VertexConnectModel.obsChecklistState(obsChecks,OBS_CHECK_KEYS);
+ const canContinue=VertexConnectModel.canContinueObs(!!state.obs.connected,obsVerified,only,chk.complete);
+ el('obs-next').disabled=locked||!canContinue;
+ renderObsChecklist(c,only,locked);
 
  el('forza-body').hidden=!quickMode&&step!==1;
  el('obs-step').hidden=!quickMode&&(step===1||step===3);
@@ -209,6 +238,18 @@ function render(){
  }
 }
 
+function openObsModal(){
+ modalSceneFeedback='';
+ el('obs-modal').hidden=false;
+ if(state?.obs?.connected){
+  request('connect/obs-check',{}).then(()=>refresh()).catch(()=>{});
+ }
+ render();
+}
+function closeObsModal(){
+ el('obs-modal').hidden=true;
+}
+
 async function refresh(){
  if(polling)return;
  polling=true;
@@ -224,6 +265,7 @@ async function refresh(){
    el('telemetry-only').checked=state.connect.telemetryOnly;
    obsVerified=state.obs.connected;
    quickMode=state.connect.complete;
+   if(quickMode)obsChecks={scene:true,format:true,encoder:true,video:true};
    step=quickMode?3:1;
   }
   if(state.connect.error&&!busy)error(state.connect.error);
@@ -269,31 +311,24 @@ el('test-obs').onclick=action(async()=>{
  await request('connect/obs',{port:el('obs-port').value,password:el('obs-password').value});
  el('obs-password').value='';
  obsVerified=true;
- lastSceneSig='';
  if(quickMode)await request('connect/complete',{telemetryOnly:false,auto:el('auto-record').checked});
 });
-el('refresh-obs-setup').onclick=action(async()=>{
- lastSceneSig='';
- await request('connect/obs-check',{});
-});
-el('fix-obs-output').onclick=action(async()=>{
- lastSceneSig='';
- await request('connect/obs-fix-output',{});
-});
-el('create-obs-scene').onclick=action(async()=>{
+el('open-obs-specs').onclick=openObsModal;
+el('close-obs-modal').onclick=closeObsModal;
+el('confirm-obs-modal').onclick=closeObsModal;
+el('obs-modal').onclick=event=>{if(event.target===el('obs-modal'))closeObsModal();};
+document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!el('obs-modal').hidden)closeObsModal();});
+for(const input of document.querySelectorAll('[data-obs-check]')){
+ input.onchange=()=>{
+  obsChecks[input.dataset.obsCheck]=input.checked;
+  render();
+ };
+}
+el('modal-create-scene').onclick=action(async()=>{
  const simSource=activeUiSim(state?.connect);
- lastSceneSig='';
- await request('connect/obs-scene',{action:'create',sim:simSource});
-});
-el('obs-scene-iracing').onchange=action(async()=>{
- const val=el('obs-scene-iracing').value;
- lastSceneSig='';
- await request('connect/obs-scene',{action:'bind',obsSceneIracing:val,activate:val||undefined});
-});
-el('obs-scene-fh6').onchange=action(async()=>{
- const val=el('obs-scene-fh6').value;
- lastSceneSig='';
- await request('connect/obs-scene',{action:'bind',obsSceneFh6:val,activate:val||undefined});
+ const res=await request('connect/obs-scene',{action:'create',sim:simSource});
+ const createdName=res?.created?.[simSource]||'VertexLab';
+ modalSceneFeedback=`Escena "${createdName}" creada ✓`;
 });
 for(const id of ['obs-port','obs-password'])el(id).oninput=()=>{obsVerified=false;render();};
 el('telemetry-only').onchange=action(async()=>{
@@ -349,7 +384,6 @@ el('browse-folder').onclick=action(async()=>{
  if(path){el('data-path').value=path;await saveSessionsFolder(path);}
 });
 window.addEventListener('vertexconnectshown',async()=>{
- lastSceneSig='';
  await refresh();
  if(quickMode&&state?.connect.complete){
   el('udp-port').value=state.connect.udpPort;

@@ -25,28 +25,16 @@
 </div>
 <div class="signal" id="forza-signal" role="status"><span class="signal-dot"></span><div><strong id="forza-state">Esperando a iRacing</strong><small id="forza-detail">Comprobando recepción de telemetría…</small></div></div>
 <button class="primary" id="forza-next" disabled>Continuar <span>→</span></button></div></section>
-<section class="step" id="obs-step" hidden><div class="config-heading"><button class="step-heading" id="obs-heading" aria-expanded="true"><span class="step-number">02</span><span>Configurar OBS<small>Video, formato y escena</small></span><span class="check" id="obs-check" hidden>✓</span></button><span class="help-anchor"><button type="button" class="help-trigger" data-help="help-obs" aria-label="Cómo configurar OBS para VertexLab" aria-describedby="help-obs"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 8v6m0-9v.3"/></svg></button><span class="help-tooltip" id="help-obs" role="tooltip" hidden>1) Herramientas → Ajustes del servidor WebSocket → Activar (puerto 4455). 2) Salida → Grabación: formato Hybrid MP4 y codificador H.264 propio (no "Igual que transmisión"). 3) Selecciona o crea tu escena de captura aquí en 1 clic.</span></span><svg class="config-icon obs-config-icon" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="11.5"/><g fill="currentColor" stroke="none"><path id="obs-swirling-blade" d="M14 4a8 8 0 0 1 7 12c1-5-2-7-5-6-3 1-5-1-2-6Z"/><use href="#obs-swirling-blade" transform="rotate(120 14 14)"/><use href="#obs-swirling-blade" transform="rotate(240 14 14)"/></g></svg></div>
+<section class="step" id="obs-step" hidden><div class="config-heading"><button class="step-heading" id="obs-heading" aria-expanded="true"><span class="step-number">02</span><span>Configurar OBS<small>WebSocket y requisitos de grabación</small></span><span class="check" id="obs-check" hidden>✓</span></button><span class="help-anchor"><button type="button" class="help-trigger" data-help="help-obs" aria-label="Dónde configurar WebSocket en OBS" aria-describedby="help-obs"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 8v6m0-9v.3"/></svg></button><span class="help-tooltip" id="help-obs" role="tooltip" hidden>En OBS: Herramientas → Ajustes del servidor WebSocket → Activar servidor WebSocket. Ahí ves el puerto y la contraseña.</span></span><svg class="config-icon obs-config-icon" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="11.5"/><g fill="currentColor" stroke="none"><path id="obs-swirling-blade" d="M14 4a8 8 0 0 1 7 12c1-5-2-7-5-6-3 1-5-1-2-6Z"/><use href="#obs-swirling-blade" transform="rotate(120 14 14)"/><use href="#obs-swirling-blade" transform="rotate(240 14 14)"/></g></svg></div>
 <div class="step-body" id="obs-body"><p class="setup-copy">En OBS: <strong>Herramientas → Ajustes del servidor WebSocket</strong>. Mantén OBS abierto mientras grabas.</p>
-<div class="obs-fields" id="obs-fields"><label><span class="field-caption">PUERTO WS</span><input id="obs-port" type="number" min="1024" max="65535" value="4455"></label><label><span class="field-caption">CONTRASEÑA WEBSOCKET</span><span class="password-action"><input id="obs-password" type="password" autocomplete="off" placeholder="Sin contraseña o clave OBS"><button class="copy connect-obs-action" id="test-obs" title="Conectar OBS" aria-label="Conectar OBS"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4 10-10"/></svg></button></span></label></div>
+<div class="obs-fields" id="obs-fields"><label><span class="field-caption">PUERTO WEBSOCKET</span><input id="obs-port" type="number" min="1024" max="65535" value="4455"></label><label><span class="field-caption">CONTRASEÑA WEBSOCKET</span><span class="password-action"><input id="obs-password" type="password" autocomplete="off" placeholder="Sin contraseña o clave OBS"><button class="copy connect-obs-action" id="test-obs" title="Conectar OBS" aria-label="Conectar OBS"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4 10-10"/></svg></button></span></label></div>
 <p id="obs-state" class="hint" role="status">Todavía no conectado</p>
-<div class="obs-guide" id="obs-guide-offline">
-<div><b>Grabación</b><span>Formato <strong>Hybrid MP4</strong> y codificador <strong>H.264</strong> propio (no "Igual que transmisión").</span></div>
-<div><b>Escena</b><span>Al conectar OBS verificamos tu formato y puedes crear tu escena de captura en 1 clic.</span></div>
-</div>
-<div class="obs-audit" id="obs-audit" hidden>
-<div class="audit-row" id="obs-output-row" data-tone="green">
-<span class="ini-dot"></span>
-<div class="audit-text"><strong id="obs-output-label">Hybrid MP4 · H.264</strong><small id="obs-output-detail">Formato, codificador y pausas compatibles.</small></div>
-<div class="audit-actions"><button type="button" class="copy compact-btn accent-btn" id="fix-obs-output" hidden>Optimizar</button><button type="button" class="icon-btn" id="refresh-obs-setup" title="Volver a revisar OBS" aria-label="Volver a revisar OBS"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg></button></div>
-</div>
-<div class="scene-box" id="obs-scene-box" data-tone="green">
-<div class="scene-head"><span class="mini-label">ESCENA DE CAPTURA</span><span class="scene-badge" id="obs-scene-badge">✓ Captura activa</span><button type="button" class="copy compact-btn" id="create-obs-scene" title="Crea una escena VertexLab con Captura de juego y audio del simulador sin borrar tus escenas">+ Crear escena</button></div>
-<div class="scene-bindings single" id="obs-scene-bindings">
-<label id="obs-scene-iracing-wrap"><span>iRacing</span><select id="obs-scene-iracing"></select></label>
-<label id="obs-scene-fh6-wrap" hidden><span>Forza</span><select id="obs-scene-fh6"></select></label>
-</div>
-</div>
-</div>
+<button type="button" class="obs-specs-btn" id="open-obs-specs" data-tone="pending">
+<span class="obs-specs-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6l1.5 1.5L7.5 5M4 12l1.5 1.5L7.5 11M4 18l1.5 1.5L7.5 17"/></svg></span>
+<span class="obs-specs-text"><strong id="obs-specs-title">Requisitos de OBS (escena y grabación)</strong><small id="obs-specs-sub">Revisa y palomea los 4 pasos antes de continuar</small></span>
+<span class="obs-specs-pill" id="obs-specs-pill">0 / 4</span>
+<span class="obs-specs-arrow" aria-hidden="true">→</span>
+</button>
 <label class="choice"><input id="telemetry-only" type="checkbox"><span><strong>No grabar video con OBS, solo telemetría.</strong><small>Podrás activar el video después.</small></span></label>
 <div class="signal obs-connection-signal" id="obs-signal" role="status"><span class="signal-dot"></span><strong id="obs-signal-label">OBS desconectado</strong></div>
 <button class="primary" id="obs-next" disabled>Continuar <span>→</span></button></div></section>
@@ -54,6 +42,69 @@
 </div>
 <section id="quick-panel" aria-label="Opciones rápidas de VertexConnect" hidden><div class="quick-connections"><div id="quick-forza-slot"></div><div id="quick-obs-slot"></div></div><div id="quick-storage"></div><div id="quick-actions"></div></section>
 <section id="storage-settings"><label class="folder-label" for="data-path">CARPETA DE SESIONES</label><div class="folder"><input id="data-path" type="text" spellcheck="false" aria-label="Carpeta de sesiones"><button class="copy" id="browse-folder" hidden aria-label="Elegir carpeta de sesiones"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7l2 3h9v12H3Z"/></svg></button><button class="copy" id="save-folder">Guardar</button></div><p class="hint">Cambiar de carpeta no mueve ni borra tus sesiones.</p></section>
-<div id="capture-options"><div class="auto-record-option"><label class="choice compact"><input id="auto-record" type="checkbox" checked><span>Detectar sesiones automáticamente</span></label><span class="help-anchor"><button type="button" class="help-trigger" data-help="help-auto-connect" aria-label="Cómo funciona la detección automática" aria-describedby="help-auto-connect"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 8v6m0-9v.3"/></svg></button><span class="help-tooltip" id="help-auto-connect" role="tooltip" hidden>En iRacing inicia al entrar a pista y pausa en garage/ESC; en Forza inicia y cierra con cada carrera. También graba video y cambia la escena en OBS automáticamente.</span></span></div><button class="primary" id="open-app">Abrir VertexLab <span>↗</span></button></div>
+<div id="capture-options"><div class="auto-record-option"><label class="choice compact"><input id="auto-record" type="checkbox" checked><span>Detectar sesiones automáticamente</span></label><span class="help-anchor"><button type="button" class="help-trigger" data-help="help-auto-connect" aria-label="Cómo funciona la detección automática" aria-describedby="help-auto-connect"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 8v6m0-9v.3"/></svg></button><span class="help-tooltip" id="help-auto-connect" role="tooltip" hidden>En iRacing inicia al entrar a pista y pausa en garage/ESC; en Forza inicia y cierra con cada carrera. También graba video automáticamente si OBS está conectado.</span></span></div><button class="primary" id="open-app">Abrir VertexLab <span>↗</span></button></div>
+
+<div class="modal-backdrop" id="obs-modal" role="dialog" aria-modal="true" aria-labelledby="obs-modal-title" hidden>
+<div class="modal-card">
+<header class="modal-head">
+<div><p class="eyebrow">GUÍA DE CONFIGURACIÓN · OBS STUDIO</p><h2 id="obs-modal-title">Checklist de OBS</h2></div>
+<div class="modal-head-right"><span class="modal-progress-pill" id="obs-modal-progress">0 / 4</span><button type="button" class="modal-close" id="close-obs-modal" aria-label="Cerrar checklist de OBS"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+</header>
+<div class="modal-list" id="obs-checklist">
+
+<label class="spec-item" data-check-item="scene">
+<input type="checkbox" data-obs-check="scene">
+<span class="spec-check-box" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="m4.5 10.5 3.6 3.6L15.5 6"/></svg></span>
+<span class="spec-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/></svg></span>
+<div class="spec-body">
+<div class="spec-top"><span class="spec-num">01</span><strong>Escena con Captura de juego</strong><span class="spec-live-badge" id="spec-badge-scene" hidden></span></div>
+<div class="spec-chips"><span>Fuentes</span><i>›</i><span>+</span><i>›</i><b>Captura de juego</b><span class="chip-soft" id="spec-scene-target">iRacingSim64DX11.exe</span></div>
+<p id="spec-scene-desc">Agrega <strong>Captura de juego</strong> en modo ventana específica apuntando al simulador (y audio de aplicación si deseas sonido limpio).</p>
+</div>
+</label>
+
+<label class="spec-item" data-check-item="format">
+<input type="checkbox" data-obs-check="format">
+<span class="spec-check-box" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="m4.5 10.5 3.6 3.6L15.5 6"/></svg></span>
+<span class="spec-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="1.5"/><path d="M7 5v14M17 5v14M3 9.5h4M17 9.5h4M3 14.5h4M17 14.5h4"/></svg></span>
+<div class="spec-body">
+<div class="spec-top"><span class="spec-num">02</span><strong>Formato de grabación: Hybrid MP4</strong><span class="spec-live-badge" id="spec-badge-format" hidden></span></div>
+<div class="spec-chips"><span>Ajustes</span><i>›</i><span>Salida</span><i>›</i><span>Grabación</span><i>›</i><b>Hybrid MP4 (.mp4)</b></div>
+<p>Evita MKV o FLV: <strong>Hybrid MP4</strong> reproduce directo en el visor y protege el video ante cierres inesperados.</p>
+</div>
+</label>
+
+<label class="spec-item" data-check-item="encoder">
+<input type="checkbox" data-obs-check="encoder">
+<span class="spec-check-box" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="m4.5 10.5 3.6 3.6L15.5 6"/></svg></span>
+<span class="spec-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1"/><path d="M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"/></svg></span>
+<div class="spec-body">
+<div class="spec-top"><span class="spec-num">03</span><strong>Codificador H.264 propio (habilita pausas)</strong><span class="spec-live-badge" id="spec-badge-encoder" hidden></span></div>
+<div class="spec-chips"><span>Salida</span><i>›</i><span>Grabación</span><i>›</i><b>NVENC / AMD / QSV H.264</b></div>
+<p>No selecciones <strong>"Igual que la transmisión"</strong>: OBS bloquea las pausas automáticas en garage y menús en ese modo.</p>
+</div>
+</label>
+
+<label class="spec-item" data-check-item="video">
+<input type="checkbox" data-obs-check="video">
+<span class="spec-check-box" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="m4.5 10.5 3.6 3.6L15.5 6"/></svg></span>
+<span class="spec-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></svg></span>
+<div class="spec-body">
+<div class="spec-top"><span class="spec-num">04</span><strong>Resolución y fluidez recomendadas</strong><span class="spec-live-badge" id="spec-badge-video" hidden></span></div>
+<div class="spec-chips"><span>Ajustes</span><i>›</i><span>Video</span><i>›</i><b>1920×1080</b><span>·</span><b>60 FPS</b></div>
+<p>Recomendado <strong>1080p a 60 FPS</strong> para sincronización cuadro a cuadro con telemetría y archivos ligeros.</p>
+</div>
+</label>
+
+</div>
+<footer class="modal-foot">
+<span class="modal-foot-note" id="obs-modal-note">Marca los 4 puntos al verificarlos en OBS para habilitar el siguiente paso.</span>
+<div class="modal-foot-actions">
+<button type="button" class="copy modal-helper-btn" id="modal-create-scene" hidden>Crear escena en OBS</button>
+<button type="button" class="primary modal-confirm-btn" id="confirm-obs-modal">Confirmar <span>✓</span></button>
+</div>
+</footer>
+</div>
+</div>
 
 </main><script src="connect-model.js"></script><script src="connect.js"></script><script src="help.js"></script></body></html>

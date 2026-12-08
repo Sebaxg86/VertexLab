@@ -128,7 +128,18 @@
    targets,
   };
  }
- const api={readiness,obsState,forzaOnline,iracingOnline,simOnline,simLabelFor,simSignal,obsSetupSummary};
+ function obsChecklistState(checkedMap,keys){
+  const list=Array.isArray(keys)?keys:['scene','format','encoder','video'];
+  const map=checkedMap||{};
+  let done=0;
+  for(const k of list)if(map[k])done++;
+  return {done,total:list.length,complete:done===list.length};
+ }
+ function canContinueObs(obsConnected,obsVerified,only,checklistComplete){
+  if(only)return true;
+  return !!(obsConnected&&obsVerified&&checklistComplete);
+ }
+ const api={readiness,obsState,forzaOnline,iracingOnline,simOnline,simLabelFor,simSignal,obsSetupSummary,obsChecklistState,canContinueObs};
  root.VertexConnectModel=api;
  if(typeof module!=='undefined')module.exports=api;
 })(globalThis);

@@ -1,5 +1,5 @@
 const test=require('node:test'),assert=require('node:assert/strict');
-const {readiness,obsState,forzaOnline,iracingOnline,simOnline,simLabelFor,simSignal,obsSetupSummary}=require('../public/connect-model.js');
+const {readiness,obsState,forzaOnline,iracingOnline,simOnline,simLabelFor,simSignal,obsSetupSummary,obsChecklistState,canContinueObs}=require('../public/connect-model.js');
 test('every Forza, OBS and telemetry-only combination has the requested readiness label',()=>{
  for(const [f,o,t,tone,text] of [
   [true,true,false,'green','LISTO PARA CAPTURAR'],[true,false,true,'green','LISTO PARA CAPTURAR · SIN VIDEO'],[true,true,true,'green','LISTO PARA CAPTURAR · SIN VIDEO'],
@@ -69,4 +69,12 @@ test('OBS setup summary classifies healthy setup, MKV/pause errors, and unbound 
  assert.equal(bad.canQuickFixOutput,true);
  assert.equal(bad.sceneTone,'red');
  assert.deepEqual(bad.missingSims,['iracing']);
+});
+test('OBS Step 2 blocks continuation until all manual checklist items are ticked (unless telemetry-only)',()=>{
+ assert.deepEqual(obsChecklistState({scene:true,format:true,encoder:false,video:false}),{done:2,total:4,complete:false});
+ assert.deepEqual(obsChecklistState({scene:true,format:true,encoder:true,video:true}),{done:4,total:4,complete:true});
+ assert.equal(canContinueObs(true,true,false,false),false);
+ assert.equal(canContinueObs(false,false,false,true),false);
+ assert.equal(canContinueObs(true,true,false,true),true);
+ assert.equal(canContinueObs(false,false,true,false),true);
 });
