@@ -155,11 +155,22 @@ class IracingShmAndLifecycleTests(unittest.TestCase):
             _, row = reader.poll()
             rec.feed(row, wall=106.0)
 
-            # 3. Hits ESC / Garage (or watches replay) for 300s -> PAUSES OBS, does NOT close stint!
-            self.builder.update_shm(backend.buffer, layout, self._sample(12.0, on_track=False), tick=4)
+            # Brief 50ms tow/reset inactive glitch must NOT slam OBS.pause()/resume()
+            self.builder.update_shm(backend.buffer, layout, self._sample(11.05, on_track=False), tick=4)
+            _, row = reader.poll()
+            rec.feed(row, wall=106.05)
+            self.assertEqual(rec.mode, 'recording')
+            self.assertEqual(obs.calls, ['start'])
+            self.builder.update_shm(backend.buffer, layout, self._sample(11.10, on_track=True, speed=46.0, pct=0.16, angle=0.82), tick=5)
+            _, row = reader.poll()
+            rec.feed(row, wall=106.10)
+            self.assertEqual(obs.calls, ['start'])
+
+            # 3. Hits ESC / Garage (or watches replay) for 300s -> PAUSES OBS after 1s debounce, does NOT close stint!
+            self.builder.update_shm(backend.buffer, layout, self._sample(12.0, on_track=False), tick=6)
             _, row = reader.poll()
             rec.feed(row, wall=107.0)
-            self.builder.update_shm(backend.buffer, layout, self._sample(312.0, on_track=True, replay=True), tick=5)
+            self.builder.update_shm(backend.buffer, layout, self._sample(312.0, on_track=True, replay=True), tick=7)
             _, row = reader.poll()
             rec.feed(row, wall=407.0)
             self.assertIsNotNone(rec.meta)
@@ -169,7 +180,7 @@ class IracingShmAndLifecycleTests(unittest.TestCase):
 
             # 4. Clicks Test again in same Practice session -> resumes same Stint 1 seamlessly
             obs.wall, obs.duration = 410.0, 2.0
-            self.builder.update_shm(backend.buffer, layout, self._sample(315.0, on_track=True, speed=48.0, pct=0.25, angle=1.2), tick=6)
+            self.builder.update_shm(backend.buffer, layout, self._sample(315.0, on_track=True, speed=48.0, pct=0.25, angle=1.2), tick=8)
             _, row = reader.poll()
             rec.feed(row, wall=410.0)
             self.assertEqual(rec.meta['id'], stint1_id)
@@ -188,7 +199,7 @@ class IracingShmAndLifecycleTests(unittest.TestCase):
 
             # 5. Server moves to Qualify lobby (sessionNum=1, IsOnTrack=False):
             #    closes Stint 1 (reconciles .ibt + attaches .rpy!) and does NOT open Stint 2 while in lobby!
-            self.builder.update_shm(backend.buffer, layout, self._sample(400.0, on_track=False, session_num=1), tick=7)
+            self.builder.update_shm(backend.buffer, layout, self._sample(400.0, on_track=False, session_num=1), tick=9)
             _, row = reader.poll()
             rec.feed(row, wall=495.0)
             self.assertIsNone(rec.meta)
@@ -201,7 +212,7 @@ class IracingShmAndLifecycleTests(unittest.TestCase):
             self.assertEqual(len(stint1_rows), 4)
 
             # 6. Driver clicks Qualify (IsOnTrack=True, sessionNum=1) -> opens Stint 2!
-            self.builder.update_shm(backend.buffer, layout, self._sample(410.0, on_track=True, session_num=1, speed=50.0), tick=8)
+            self.builder.update_shm(backend.buffer, layout, self._sample(410.0, on_track=True, session_num=1, speed=50.0), tick=10)
             _, row = reader.poll()
             rec.feed(row, wall=505.0)
             self.assertIsNotNone(rec.meta)
@@ -233,6 +244,11 @@ class IracingShmAndLifecycleTests(unittest.TestCase):
                 self.assertTrue(status['iracingConnected'])
                 self.assertEqual(status['carName'], 'Porsche 911 GT3 R (992)')
                 self.assertEqual(status['recordingSim'], SIM_IRACING)
+
+                # While recording iRacing (.obs-owned.json exists in data/), /api/library must NEVER fail!
+                self.assertTrue((root / 'sessions' / '.obs-owned.json').is_file())
+                live_library = runtime.sessions(offset=0, limit=12)
+                self.assertEqual(live_library['total'], 1)
 
                 # While recording iRacing, an FH6 UDP packet must NOT clobber active sim or recording
                 runtime.ingest(fh6_packet(active=True, event=True, car=1009))

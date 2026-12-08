@@ -10,6 +10,14 @@ from sims.schema import SIM_FH6
 
 CATALOG_PATH = Path(__file__).parent/'cars.json'
 CARS = json.loads(CATALOG_PATH.read_text(encoding='utf-8')) if CATALOG_PATH.exists() else {}
+SESSION_ID_RE = re.compile(r'^[0-9a-f]{32}$')
+
+
+def session_json_files(data_dir):
+    directory = Path(data_dir)
+    if not directory.is_dir():
+        return []
+    return [p for p in directory.glob('*.json') if SESSION_ID_RE.match(p.stem)]
 
 
 def car_name(ordinal):
@@ -36,6 +44,7 @@ class Recorder:
         self.last_row = None
         self.t = 0
         self.negative_since = None
+        self.inactive_since = None
         self.block_auto = False
         self.segment = None
         self.paused_video = None
@@ -125,7 +134,7 @@ class Recorder:
     def _find_legacy_orphan_session(self):
         if not self.data.is_dir():
             return None, None
-        candidates = sorted(self.data.glob('*.json'), key=lambda p: p.stat().st_mtime, reverse=True)
+        candidates = sorted(session_json_files(self.data), key=lambda p: p.stat().st_mtime, reverse=True)
         for path in candidates[:10]:
             try:
                 meta = json.loads(path.read_text(encoding='utf-8'))
@@ -234,7 +243,7 @@ class Recorder:
                 counter = int(counter_path.read_text())
             except (FileNotFoundError, ValueError):
                 counter = 0
-            for path in self.data.glob('*.json'):
+            for path in session_json_files(self.data):
                 match = re.fullmatch(r'Sesión libre (\d+)', json.loads(path.read_text(encoding='utf-8')).get('name', ''))
                 if match:
                     counter = max(counter, int(match[1]))
@@ -262,6 +271,7 @@ class Recorder:
             self.segment = None
             self.paused_video = None
             self.negative_since = None
+            self.inactive_since = None
             self.error = None
             on_begin = getattr(adapter, 'on_session_begin', None)
             if on_begin:
@@ -359,6 +369,7 @@ class Recorder:
             self.mode = 'armed' if self.auto else 'idle'
             self.segment = None
             self.negative_since = None
+            self.inactive_since = None
             self.revision += 1
             if reason == 'manual':
                 self.block_auto = True
@@ -400,7 +411,14 @@ class Recorder:
                     if end_reason:
                         self.finish(end_reason)
                         return
-                self.pause('inactive-event')
+                debounce = getattr(adapter, 'pause_debounce_seconds', 0.0) or 0.0
+                if debounce > 0:
+                    if self.inactive_since is None:
+                        self.inactive_since = wall
+                    if wall - self.inactive_since >= debounce:
+                        self.pause('inactive-event')
+                else:
+                    self.pause('inactive-event')
                 confirm_window = getattr(adapter, 'end_confirm_seconds', self.END_CONFIRM)
                 if sim_id == SIM_FH6:
                     confirm_window = self.END_CONFIRM
@@ -414,6 +432,7 @@ class Recorder:
             return
 
         self.negative_since = None
+        self.inactive_since = None
         if self.meta and self.last_row:
             if adapter.should_split(self.last_row, row, self.meta):
                 self.finish('new-event')

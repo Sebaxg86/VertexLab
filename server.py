@@ -19,7 +19,7 @@ from urllib.parse import urlparse, quote, parse_qs
 
 from game_presence import GamePresence
 from obs_control import OBS
-from recorder import Recorder, car_name
+from recorder import Recorder, car_name, session_json_files
 from sims import SourceManager, FH6Adapter, SIM_FH6, SIM_IRACING
 from sims.iracing import IracingAdapter
 from sims.iracing_shm import IracingShmSource
@@ -166,7 +166,7 @@ class Runtime:
 
     def sessions(self, offset=None, limit=None):
         with self.lock:
-            sessions = sorted([json.loads(p.read_text(encoding='utf-8')) for p in self.data.glob('*.json')],
+            sessions = sorted([json.loads(p.read_text(encoding='utf-8')) for p in session_json_files(self.data)],
                               key=lambda s:s['created'], reverse=True)
         if offset is None:
             for meta in sessions:
@@ -575,7 +575,7 @@ class Runtime:
             if video:
                 if video.suffix.lower() not in ('.mp4','.mkv','.mov','.webm','.flv','.ts','.m4v'):
                     raise ValueError('El archivo asociado no es un video reconocido')
-                for other in self.data.glob('*.json'):
+                for other in session_json_files(self.data):
                     if other == path:
                         continue
                     shared = json.loads(other.read_text(encoding='utf-8')).get('videoPath')

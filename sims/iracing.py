@@ -26,7 +26,8 @@ class IracingAdapter:
     sim_id = SIM_IRACING
     end_confirm_seconds = None
     end_reason = 'iracing-disconnected'
-    pause_after = 0.8
+    pause_after = 1.5
+    pause_debounce_seconds = 1.0
 
     def __init__(
         self,
