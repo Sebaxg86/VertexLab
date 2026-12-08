@@ -952,3 +952,114 @@ body:not(.live-view) .pedal-track i {
 @media (prefers-reduced-motion: reduce) {
   .pedal-track i { transition: none; }
 }
+
+/* Structured multi-sim header, library & LIVE identity hierarchy. */
+.sim-badge {
+  display: inline-flex;
+  align-items: stretch;
+  flex-shrink: 0;
+  border: 1px solid #593545;
+  border-radius: 2px;
+  overflow: hidden;
+  font-family: RaceNumbers, 'Segoe UI', sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: .45px;
+  background: #141016;
+  box-shadow: inset 0 1px #ffffff14;
+}
+.sim-badge b {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 7px;
+  background: linear-gradient(135deg, #3e1925, #251018);
+  color: #ff99aa;
+  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 1px;
+}
+.sim-badge > span {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 8px;
+  color: #e6d7e0;
+  background: #110e13;
+  white-space: nowrap;
+}
+.sim-badge.compact-sim-badge {
+  font-size: 11.5px;
+}
+.sim-badge.compact-sim-badge b {
+  padding: 3px 6px;
+  font-size: 10px;
+  letter-spacing: .9px;
+}
+.sim-badge.compact-sim-badge > span {
+  padding: 3px 7px;
+  font-size: 11.5px;
+}
+.header-track {
+  color: #e4d4dd;
+  font-family: RaceNumbers, 'Segoe UI', sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.header-car-note {
+  color: #c4a9b8;
+  font-family: RaceNumbers, 'Segoe UI', sans-serif;
+  font-size: 12.5px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.header-car-note::after {
+  content: ' ·';
+  color: #7d6472;
+}
+.track-config-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border: 1px solid #3f303a;
+  border-radius: 2px;
+  background: #19131a;
+  color: #bda8b6;
+  font-family: RaceNumbers, 'Segoe UI', sans-serif;
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .3px;
+  line-height: 1.15;
+  white-space: nowrap;
+}
+.picker-custom-name.picker-circuit {
+  display: flex !important;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+.picker-track-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#session-picker .track-config-chip {
+  font-size: 10px;
+  padding: 1px 5px;
+}
+body:not(.live-view) .app-header .session-heading #session-info {
+  gap: 7px;
+  overflow: hidden;
+}
+@media (max-width: 600px) {
+  .header-track { font-size: 12px; }
+  .track-config-chip { font-size: 10px; padding: 1px 5px; }
+  .sim-badge.compact-sim-badge b { font-size: 9px; padding: 2px 5px; }
+}

@@ -32,6 +32,45 @@ ROOT = Path(__file__).resolve().parent
 BRANDS = json.loads((ROOT/'car-brands.json').read_text(encoding='utf-8')) if (ROOT/'car-brands.json').exists() else {}
 
 
+def _build_brand_matchers(brands_map):
+    by_name = {}
+    for entry in (brands_map or {}).values():
+        if isinstance(entry, dict) and entry.get('name') and entry.get('logo'):
+            by_name.setdefault(entry['name'].casefold(), entry)
+    alias_rules = (
+        (r'(?<![A-Za-z0-9])bmw\s+m(?:\d|\s|-|$)', 'bmw m'),
+        (r'(?<![A-Za-z0-9])(?:mercedes[- ]?amg|amg)(?![A-Za-z0-9])', 'mercedes-amg'),
+        (r'(?<![A-Za-z0-9])mercedes(?![A-Za-z0-9])', 'mercedes-benz'),
+        (r'(?<![A-Za-z0-9])corvette(?![A-Za-z0-9])', 'chevrolet corvette'),
+        (r'(?<![A-Za-z0-9])mustang(?![A-Za-z0-9])', 'ford mustang'),
+        (r'(?<![A-Za-z0-9])chevy(?![A-Za-z0-9])', 'chevrolet'),
+        (r'(?<![A-Za-z0-9])vw(?![A-Za-z0-9])', 'volkswagen'),
+        (r'(?<![A-Za-z0-9])(?:gr86|supra)(?![A-Za-z0-9])', 'toyota'),
+        (r'(?<![A-Za-z0-9])(?:mx-?5|miata)(?![A-Za-z0-9])', 'mazda'),
+        (r'(?<![A-Za-z0-9])citroen(?![A-Za-z0-9])', 'citroën'),
+    )
+    matchers = []
+    for pattern, target in alias_rules:
+        if target in by_name:
+            matchers.append((re.compile(pattern, re.IGNORECASE), by_name[target]))
+    for key in sorted(by_name, key=len, reverse=True):
+        matchers.append((re.compile(r'(?<![A-Za-z0-9])' + re.escape(key) + r'(?![A-Za-z0-9])', re.IGNORECASE), by_name[key]))
+    return matchers
+
+
+_BRAND_MATCHERS = _build_brand_matchers(BRANDS)
+
+
+def resolve_brand(ordinal=0, car_name_str=None):
+    if ordinal and str(ordinal) in BRANDS:
+        return BRANDS[str(ordinal)]
+    if isinstance(car_name_str, str) and car_name_str.strip():
+        for pattern, entry in _BRAND_MATCHERS:
+            if pattern.search(car_name_str):
+                return entry
+    return None
+
+
 class ThreadingHTTPServer(BaseHTTPServer):
     # Windows address reuse can let two RaceLab processes share the HTTP port.
     allow_reuse_address = os.name != 'nt'
@@ -119,6 +158,7 @@ class Runtime:
         with self.live_lock:
             result.update(self.live)
             result['activeSim'] = self.active_sim
+            result['simMode'] = self.source_manager.mode
             result['lastKnownCar'] = self.last_known_car
             result['lastDrivingPacket'] = self.last_driving_packet
             result['packetAge'] = max(0, now-self.last_packet_monotonic) if self.last_packet_monotonic is not None else None
@@ -148,10 +188,10 @@ class Runtime:
     def _attach_preview(self, meta):
         if meta.get('sim', SIM_FH6) == SIM_FH6:
             meta['carName'] = car_name(meta.get('carOrdinal', 0))
-            meta['brand'] = BRANDS.get(str(meta.get('carOrdinal')))
+            meta['brand'] = resolve_brand(meta.get('carOrdinal', 0), meta['carName'])
         else:
             meta['carName'] = meta.get('carName') or meta.get('name') or 'iRacing'
-            meta.setdefault('brand', None)
+            meta['brand'] = meta.get('brand') or resolve_brand(meta.get('carOrdinal', 0), meta['carName'])
         path = self.data/(meta['id']+'.jsonl')
         try:
             stat = path.stat()
@@ -208,7 +248,7 @@ class Runtime:
                     duration=crow.get('duration'),
                     version=crow.get('version', 2),
                     featured=bool(crow.get('featured')),
-                    brand=BRANDS.get(str(crow.get('car_ordinal'))),
+                    brand=resolve_brand(crow.get('car_ordinal', 0), crow.get('car_name')),
                     preview=crow.get('preview'),
                     availability=dict(local=False, cloud=True),
                     cloud=cloud_info,
@@ -391,6 +431,12 @@ class Runtime:
             meta['availability'] = dict(local=True, cloud=crow is not None)
             if crow:
                 meta['cloud'] = self._cloud_info(crow)
+            if meta.get('sim', SIM_FH6) == SIM_FH6:
+                meta.setdefault('carName', car_name(meta.get('carOrdinal', 0)))
+                meta['brand'] = resolve_brand(meta.get('carOrdinal', 0), meta.get('carName'))
+            else:
+                meta['carName'] = meta.get('carName') or meta.get('name') or 'iRacing'
+                meta['brand'] = meta.get('brand') or resolve_brand(meta.get('carOrdinal', 0), meta['carName'])
             return dict(meta=meta, laps=analyze(rows))
 
         crow = self._get_cloud_row(sid)
@@ -413,10 +459,10 @@ class Runtime:
             meta['offset'] = float(crow.get('sync_offset') or 0)
         if meta.get('sim', SIM_FH6) == SIM_FH6:
             meta['carName'] = crow.get('car_name') or car_name(meta.get('carOrdinal', 0))
-            meta['brand'] = BRANDS.get(str(meta.get('carOrdinal')))
+            meta['brand'] = resolve_brand(meta.get('carOrdinal', 0), meta['carName'])
         else:
             meta['carName'] = crow.get('car_name') or meta.get('carName') or meta.get('name') or 'iRacing'
-            meta.setdefault('brand', None)
+            meta['brand'] = meta.get('brand') or resolve_brand(meta.get('carOrdinal', 0), meta['carName'])
         meta['availability'] = dict(local=False, cloud=True)
         meta['cloud'] = self._cloud_info(crow)
         return dict(meta=meta, laps=laps)
@@ -661,10 +707,15 @@ class Runtime:
                     self.last_driving_packet = row
             else:
                 if row.get('carName') or row.get('carId'):
+                    live_car_name = row.get('carName') or 'iRacing'
                     self.last_known_car = dict(ordinal=0, carId=row.get('carId'),
-                                               name=row.get('carName') or 'iRacing',
-                                               carClass=None, carPI=None, brand=None,
-                                               sim=sim_id, trackName=row.get('trackName'))
+                                               name=live_car_name,
+                                               carClass=None, carPI=None,
+                                               brand=resolve_brand(0, live_car_name),
+                                               sim=sim_id,
+                                               trackName=row.get('trackName'),
+                                               trackConfig=row.get('trackConfig'),
+                                               sessionType=row.get('sessionType'))
                 if row.get('active'):
                     self.last_driving_packet = row
             now_mono = time.monotonic()

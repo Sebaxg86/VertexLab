@@ -163,6 +163,7 @@ async function loadSession(id) {
   setPlaying(false);
   clearVideo();
   session = await api('sessions/' + id);
+  if (session.meta?.brand) headerBrands.set(VertexHomeModel.brandKey(session.meta), session.meta.brand);
   clearAnalysisHover();preferredMapLap=null;expandedMetric=null;setMetricLayout();
   setViewLayout(false);history.replaceState(null,'','#session/'+id);
   sessionRpmPeak = session.laps.reduce((peak,lap)=>lap.rows.reduce((max,row)=>Number.isFinite(row.rpm)?Math.max(max,row.rpm):max,peak),0);
@@ -170,7 +171,7 @@ async function loadSession(id) {
   scaleCache.clear(); chartRange = null; legendKey = null; $('telemetry-scroll').scrollTop = 0;
   selected = new Set(session.laps.map(lap => lap.id));
   reference = session.laps[0]?.id ?? null;
-  $('title').textContent = session.meta.name;
+  $('title').textContent = VertexHomeModel.sessionPresentation(session.meta).headerTitle;
   $('offset').value = session.meta.offset || 0;
   $('session-info').textContent = `Clase ${session.meta.carClass ?? '—'} · PI ${session.meta.carPI ?? '—'} · ${session.laps.reduce((n, l) => n + l.rows.length, 0)} muestras${session.meta.ended ? '' : ' · Usa Actualizar para recargar una sesión abierta'}`;
   allMode=true; allRows=RaceAnalysis.sessionRows(session.laps); videoChoices=[];

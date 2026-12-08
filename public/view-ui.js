@@ -1,6 +1,7 @@
 const headerBrands=new Map();
 function renderHeaderBrand(){
-  const container=$('header-brand'),brand=session?headerBrands.get(session.meta.carOrdinal):null;
+  const container=$('header-brand');
+  const brand=session?(session.meta.brand||headerBrands.get(VertexHomeModel.brandKey(session.meta))):null;
   if(!brand?.logo){container.hidden=true;container.replaceChildren();return;}
   if(container.dataset.logo===brand.logo&&container.firstElementChild){container.hidden=false;return;}
   container.replaceChildren();container.dataset.logo=brand.logo;
@@ -15,13 +16,31 @@ function renderHeaderBrand(){
     const age=Number.isFinite(state?.packetAge)?state.packetAge+(Number.isFinite(elapsed)?elapsed:0):Math.max(0,now-(state?.lastPacket??-Infinity));
     const online=!!((stream||elapsed<2)&&state?.packet&&!state.udpError&&(age<5||state.gameRunning===true));
     const fresh=age<2;
-    const isIracing=(state?.activeSim||state?.packet?.sim)==='iracing';
+    const sim=(state?.activeSim||state?.packet?.sim||state?.simMode||'fh6');
+    const isIracing=sim==='iracing';
     const pausedDetail=isIracing?'iRacing conectado · en garage o pausa':'Forza conectado · juego en pausa o menú';
-    return {online,active:online&&fresh&&!!state.packet.active,label:online?'LIVE':'OFFLINE',detail:!stream?'Servidor desconectado · reconectando…':state?.udpError?'No se pudo abrir el receptor UDP':online?!fresh?'Señal interrumpida · esperando nuevos datos':state.packet.active?'Recibiendo telemetría en tiempo real':pausedDetail:'Sin señal de Forza · esperando Data Out'};
+    const offlineDetail=isIracing?'Sin señal de iRacing · esperando telemetría':sim==='auto'?'Sin señal · esperando Forza o iRacing':'Sin señal de Forza · esperando Data Out';
+    return {online,active:online&&fresh&&!!state.packet.active,label:online?'LIVE':'OFFLINE',detail:!stream?'Servidor desconectado · reconectando…':state?.udpError?'No se pudo abrir el receptor UDP':online?!fresh?'Señal interrumpida · esperando nuevos datos':state.packet.active?'Recibiendo telemetría en tiempo real':pausedDetail:offlineDetail};
   }
-  function rememberCar(previous,state){const ordinal=state?.packet?.carOrdinal;if(ordinal>0&&state.carName)return {ordinal,name:state.carName,carClass:state.packet.carClass,carPI:state.packet.carPI,brand:state.lastKnownCar?.ordinal===ordinal?state.lastKnownCar.brand:null};if(state?.packet?.sim&&state.packet.sim!=='fh6'&&state.carName)return {ordinal:0,carId:state.packet.carId,name:state.carName,carClass:null,carPI:null,brand:null,sim:state.packet.sim};if(state?.lastKnownCar&&(state.lastKnownCar.ordinal>0||(state.lastKnownCar.sim&&state.lastKnownCar.sim!=='fh6'&&state.lastKnownCar.name)))return state.lastKnownCar;return previous;}
+  function rememberCar(previous,state){
+    const ordinal=state?.packet?.carOrdinal;
+    if(ordinal>0&&state.carName)return {ordinal,name:state.carName,carClass:state.packet.carClass,carPI:state.packet.carPI,brand:state.lastKnownCar?.ordinal===ordinal?state.lastKnownCar.brand:null};
+    if(state?.packet?.sim&&state.packet.sim!=='fh6'&&state.carName){
+      const known=state.lastKnownCar?.sim===state.packet.sim&&state.lastKnownCar?.name===state.carName?state.lastKnownCar:null;
+      return {ordinal:0,carId:state.packet.carId,name:state.carName,carClass:null,carPI:null,brand:known?.brand||null,sim:state.packet.sim,trackName:state.packet.trackName||known?.trackName||null,trackConfig:state.packet.trackConfig||known?.trackConfig||null,sessionType:state.packet.sessionType||known?.sessionType||null};
+    }
+    if(state?.lastKnownCar&&(state.lastKnownCar.ordinal>0||(state.lastKnownCar.sim&&state.lastKnownCar.sim!=='fh6'&&state.lastKnownCar.name)))return state.lastKnownCar;
+    return previous;
+  }
   function rememberSample(previous,state){const pkt=state?.packet,validCar=pkt&&(pkt.carOrdinal>0||(pkt.sim&&pkt.sim!=='fh6'));return pkt?.active&&validCar?pkt:state?.lastDrivingPacket||previous;}
-  function notice(online,sample){return !online?'Abre Forza para ver la telemetría en LIVE':!sample?'Juega para ver la telemetría en tiempo real':null;}
+  function notice(online,sample,simMode='fh6'){
+    if(!online){
+      if(simMode==='iracing')return 'Abre iRacing para ver la telemetría en LIVE';
+      if(simMode==='auto')return 'Abre tu simulador para ver la telemetría en LIVE';
+      return 'Abre Forza para ver la telemetría en LIVE';
+    }
+    return !sample?'Juega para ver la telemetría en tiempo real':null;
+  }
   root.RaceConnection={connection,rememberCar,rememberSample,notice};
   if(typeof module!=='undefined')module.exports=root.RaceConnection;
 })(globalThis);
@@ -43,16 +62,30 @@ function createPerformanceBadge(classId,pi,compact=false){
  const badge=document.createElement('span');badge.className='live-performance'+(compact?' compact-performance':'');badge.dataset.class=label;badge.setAttribute('aria-label','Clase '+label+', '+pi+' puntos');
  const group=document.createElement('b');group.textContent=label;const points=document.createElement('span');points.textContent=pi;badge.append(group,points);return badge;
 }
+function createSimBadge(simLabel,sessionLabel,compact=false){
+ if(!simLabel&&!sessionLabel)return null;
+ const badge=document.createElement('span');
+ badge.className='sim-badge'+(compact?' compact-sim-badge':'');
+ if(simLabel){const sim=document.createElement('b');sim.textContent=simLabel;badge.append(sim);}
+ if(sessionLabel){const kind=document.createElement('span');kind.textContent=sessionLabel;badge.append(kind);}
+ return badge;
+}
 function renderLiveVehicle(id,online,fallback){
  const box=$(id),car=online?liveCarMemory:null;
- const brand=car?.brand||headerBrands.get(car?.ordinal);
+ const brand=car?.brand||headerBrands.get(VertexHomeModel.brandKey(car?{carOrdinal:car.ordinal,carName:car.name}:null));
  const key=JSON.stringify([car,brand,fallback]);if(box.dataset.vehicleKey===key)return;
  box.dataset.vehicleKey=key;box.classList.toggle('live-vehicle',!!car);box.replaceChildren();
  if(!car){box.textContent=fallback;return;}
  const row=document.createElement('span');row.className='live-vehicle-title-row';
  if(brand?.logo){const logo=document.createElement('img');logo.className='live-vehicle-brand'+(brand.logo.endsWith('.svg')?' brand-vector':'');logo.src=brand.logo;logo.alt=brand.name;logo.width=76;logo.height=72;logo.onerror=()=>{logo.hidden=true;};row.append(logo);}
  const name=document.createElement('span');name.className='live-vehicle-name';name.textContent=car.name;row.append(name);box.append(row);
- const badge=createPerformanceBadge(car.carClass,car.carPI);if(badge)box.append(badge);
+ const badge=createPerformanceBadge(car.carClass,car.carPI);
+ if(badge)box.append(badge);
+ else if(car.sim==='iracing'){
+  const circuit=VertexHomeModel.trackDisplay(car.trackName,car.trackConfig);
+  const meta=createSimBadge('iRacing',circuit.full||VertexHomeModel.sessionTypeLabel(car.sessionType)||null);
+  if(meta)box.append(meta);
+ }
 }
 function updateLiveView(){
   updateHomeLive();
@@ -68,7 +101,7 @@ function updateLiveView(){
   const car=liveCarMemory?.name||null;
   setViewText('session-info','');
   renderLiveVehicle('live-car',state.online,state.online?'Esperando datos del vehículo':'Listo para tu próxima salida');
-  const notice=RaceConnection.notice(state.online,liveSampleMemory),blocked=notice!==null;
+  const notice=RaceConnection.notice(state.online,liveSampleMemory,latest?.simMode||latest?.activeSim||'fh6'),blocked=notice!==null;
   if(notice)setViewText('live-notice-title',notice);
   document.body.classList.toggle('live-offline',blocked);
   $('live-dashboard-host').inert=blocked;
@@ -89,7 +122,7 @@ function setViewLayout(isLive){
   $('workspace').hidden=isLive;$('live-workspace').hidden=!isLive;$('player').hidden=isLive;
   $('instant-dashboard').setAttribute('aria-label',isLive?'Instrumentos LIVE en tiempo real':'Indicadores del instante observado');
   if(isLive)$('live-dashboard-host').append($('instant-dashboard'));
-  else{document.querySelector('.visual-column').append($('instant-dashboard'));$('view-eyebrow').textContent='ANÁLISIS DE SESIÓN';}
+  else{document.querySelector('.visual-column').append($('instant-dashboard'));$('view-eyebrow').textContent=session?VertexHomeModel.sessionPresentation(session.meta).eyebrow:'ANÁLISIS DE SESIÓN';}
   updateLiveView();renderHeaderBrand();
 }
 function openLiveView(){
@@ -103,7 +136,7 @@ function openLiveView(){
   history.replaceState(null,'',globalThis.VertexBrowser?.enabled?'#viewer':'#live');setViewLayout(true);draw();
 }
 function createSessionButton(item){
-  headerBrands.set(item.carOrdinal,item.brand);
+  if(item.brand)headerBrands.set(VertexHomeModel.brandKey(item),item.brand);
     const button=document.createElement('button');button.className='picker-session';
     button.setAttribute('aria-current',session?.meta.id===item.id?'page':'false');
     const preview=document.createElement('span');preview.className='picker-route';
@@ -122,18 +155,34 @@ function createSessionButton(item){
     }else{brand.textContent='—';brand.title='Marca sin identificar';}
     const text=document.createElement('span');text.className='picker-session-text';
     const title=document.createElement('b'),date=document.createElement('small');
-    const knownCar=item.carName&&!item.carName.startsWith('Vehículo #');
+    const info=VertexHomeModel.sessionPresentation(item);
     if(item.demo){
       title.textContent=item.name||item.carName||'Demo';
-      if(knownCar&&item.carName!==title.textContent){const label=document.createElement('span');label.className='picker-custom-name';label.textContent=item.carName;text.append(label);}
+      if(item.carName&&!item.carName.startsWith('Vehículo #')&&item.carName!==title.textContent){const label=document.createElement('span');label.className='picker-custom-name';label.textContent=item.carName;text.append(label);}
       date.textContent=(item.lapCount?item.lapCount+' vueltas · ':'')+'Sesión de prueba · Video + telemetría';
+    }else if(info.structured){
+      title.textContent=info.listTitle;
+      if(info.track||info.listSubtitle){
+        const line=document.createElement('span');line.className='picker-custom-name picker-circuit';
+        if(info.track){
+          const trackEl=document.createElement('span');trackEl.className='picker-track-name';
+          trackEl.textContent=info.headerCarNote?`${info.headerTitle} · ${info.track}`:info.track;
+          line.append(trackEl);
+          if(info.trackConfig){const cfg=document.createElement('em');cfg.className='track-config-chip';cfg.textContent=info.trackConfig;line.append(cfg);}
+        }else{line.textContent=info.listSubtitle;}
+        text.append(line);
+      }
+      date.textContent=new Date(item.created*1000).toLocaleString()+(item.version===2&&!item.ended?' · En curso':'');
     }else{
-      title.textContent=knownCar?item.carName:item.name;
-      if(knownCar&&item.name!==item.carName){const label=document.createElement('span');label.className='picker-custom-name';label.textContent=item.name;text.append(label);}
+      title.textContent=info.listTitle;
+      if(info.listSubtitle){const label=document.createElement('span');label.className='picker-custom-name';label.textContent=info.listSubtitle;text.append(label);}
       date.textContent=new Date(item.created*1000).toLocaleString()+(item.version===2&&!item.ended?' · En curso':'');
     }
     if(item.featured){const star=document.createElement('span');star.className='session-star';star.textContent='★';star.setAttribute('aria-label','Sesión destacada');title.append(star);}
-    const metadata=document.createElement('span');metadata.className='picker-session-metadata';const badge=createPerformanceBadge(item.carClass,item.carPI,true);if(badge)metadata.append(badge);metadata.append(date);text.prepend(title);text.append(metadata);button.append(preview,brand,text);
+    const metadata=document.createElement('span');metadata.className='picker-session-metadata';
+    const badge=createPerformanceBadge(item.carClass,item.carPI,true)||(info.structured?createSimBadge(info.simLabel,info.sessionLabel,true):null);
+    if(badge)metadata.append(badge);
+    metadata.append(date);text.prepend(title);text.append(metadata);button.append(preview,brand,text);
   return button;
 }
 function renderPickerSessions(items){
@@ -141,7 +190,7 @@ function renderPickerSessions(items){
   $('picker-count').textContent=items.length;
   if(!items.length){const empty=document.createElement('p');empty.className='picker-empty';empty.textContent='Tus carreras aparecerán aquí cuando se guarden.';container.append(empty);}
   for(const item of items){
-    headerBrands.set(item.carOrdinal,item.brand);
+    if(item.brand)headerBrands.set(VertexHomeModel.brandKey(item),item.brand);
     const button=createSessionButton(item);
     button.onclick=action(async()=>{button.disabled=true;try{await transitionView(()=>load(item.id));setSessionPicker(false);setMenu(false);}finally{button.disabled=false;}});
     button.append(createAvailability(item));container.append(button);

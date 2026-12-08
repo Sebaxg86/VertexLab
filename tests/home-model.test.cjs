@@ -41,3 +41,55 @@ test('FH6 classes include R and the shifted X, with compatible 999-point senders
  assert.equal(classLabel(5,900),'S2');assert.equal(classLabel(6,901),'R');assert.equal(classLabel(6,998),'R');assert.equal(classLabel(7,999),'X');assert.equal(classLabel(6,999),'X');
  assert.equal(classLabel(3,613),'A');assert.equal(classLabel(99,800),null);assert.equal(classLabel(null,800),null);
 });
+
+test('iRacing sessions present structured car title, circuit+layout, localized session type, and brand resolution',()=>{
+ const {sessionPresentation,sessionTypeLabel,resolveBrandByName,brandKey}=require('../public/home-model.js');
+ assert.equal(sessionTypeLabel('Offline Testing'),'Prueba libre');
+ assert.equal(sessionTypeLabel('Practice'),'Práctica');
+ assert.equal(sessionTypeLabel('Qualify'),'Clasificación');
+ assert.equal(sessionTypeLabel('Race'),'Carrera');
+
+ const auto=sessionPresentation({
+  sim:'iracing',
+  name:'Offline Testing · Charlotte Motor Speedway · BMW M2 Racing (G87)',
+  carName:'BMW M2 Racing (G87)',
+  trackName:'Charlotte Motor Speedway',
+  trackConfig:'2025 Roval',
+  sessionType:'Offline Testing'
+ });
+ assert.equal(auto.structured,true);
+ assert.equal(auto.eyebrow,'ANÁLISIS · IRACING');
+ assert.equal(auto.headerTitle,'BMW M2 Racing (G87)');
+ assert.equal(auto.headerCarNote,null);
+ assert.equal(auto.listTitle,'BMW M2 Racing (G87)');
+ assert.equal(auto.track,'Charlotte Motor Speedway');
+ assert.equal(auto.trackConfig,'2025 Roval');
+
+ const custom=sessionPresentation({
+  sim:'iracing',
+  name:'Setup lluvia viernes',
+  carName:'Toyota GR86',
+  trackName:'Virginia International Raceway',
+  trackConfig:'Grand Course',
+  sessionType:'Practice'
+ });
+ assert.equal(custom.headerTitle,'Setup lluvia viernes');
+ assert.equal(custom.headerCarNote,'Toyota GR86');
+ assert.equal(custom.listTitle,'Toyota GR86');
+ assert.equal(custom.eyebrow,'ANÁLISIS · IRACING');
+
+ const fh6=sessionPresentation({sim:'fh6',name:'Carrera nocturna',carName:'2022 Toyota GR86'});
+ assert.equal(fh6.structured,false);
+ assert.equal(fh6.eyebrow,'ANÁLISIS DE SESIÓN');
+ assert.equal(fh6.headerTitle,'Carrera nocturna');
+ assert.equal(fh6.listTitle,'2022 Toyota GR86');
+ assert.equal(fh6.listSubtitle,'Carrera nocturna');
+
+ const brands=require('../car-brands.json');
+ assert.equal(resolveBrandByName('BMW M2 Racing (G87)',brands)?.logo,'brand-bmw-m.png');
+ assert.equal(resolveBrandByName('Toyota GR86',brands)?.logo,'emblem-toyota.svg');
+ assert.equal(resolveBrandByName('Porsche 911 GT3 R (992)',brands)?.logo,'emblem-porsche.svg');
+ assert.equal(resolveBrandByName('Mercedes-AMG GT3 2020',brands)?.logo,'brand-mercedes-amg.png');
+ assert.equal(resolveBrandByName('Dallara F3',brands),null);
+ assert.notEqual(brandKey({carOrdinal:0,carName:'BMW M2 Racing (G87)'}),brandKey({carOrdinal:0,carName:'Toyota GR86'}));
+});

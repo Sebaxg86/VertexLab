@@ -391,6 +391,15 @@ class IracingIbtTests(unittest.TestCase):
         self.assertTrue(rows[1]['absActive'])
         self.assertFalse(rows[2]['absActive'])
 
+    def test_resolve_brand_matches_iracing_car_names_without_false_positives(self):
+        from server import resolve_brand
+        self.assertEqual(resolve_brand(0, 'BMW M2 Racing (G87)')['logo'], 'brand-bmw-m.png')
+        self.assertEqual(resolve_brand(0, 'Toyota GR86')['logo'], 'emblem-toyota.svg')
+        self.assertEqual(resolve_brand(0, 'Porsche 911 GT3 R (992)')['logo'], 'emblem-porsche.svg')
+        self.assertEqual(resolve_brand(0, 'Global Mazda MX-5 Cup')['logo'], 'emblem-mazda.svg')
+        self.assertEqual(resolve_brand(0, 'Mercedes-AMG GT3 2020')['logo'], 'brand-mercedes-amg.png')
+        self.assertIsNone(resolve_brand(0, 'Dallara F3'))
+
 
 if __name__ == '__main__':
     unittest.main()

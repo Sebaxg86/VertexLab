@@ -14,9 +14,28 @@ function refreshTransport(){const b=playbackBounds();$('time').max=Math.max(0,b.
 function renderCarBadges(){
   $('session-info').replaceChildren();
   if(!session){$('session-info').textContent='Abre una sesión desde el menú';return;}
-  const meta=session.meta,badge=createPerformanceBadge(meta.carClass,meta.carPI,true);
+  const meta=session.meta,info=VertexHomeModel.sessionPresentation(meta);
+  $('view-eyebrow').textContent=info.eyebrow;
+  $('title').textContent=info.headerTitle;
+  const trigger=$('session-trigger');
+  if(trigger)trigger.title=[info.headerTitle,info.headerCarNote,info.trackFull,info.sessionLabel].filter(Boolean).join(' · ');
+  const badge=createPerformanceBadge(meta.carClass,meta.carPI,true);
   if(badge)$('session-info').append(badge);
-  if(meta.demo&&meta.carName&&meta.carName!==meta.name){const car=document.createElement('span');car.textContent=' · '+meta.carName;$('session-info').append(car);}
+  if(info.structured){
+    if((info.sessionLabel||info.simLabel)&&!badge){
+      const simBadge=createSimBadge(info.sessionLabel||info.simLabel,null,true);
+      if(simBadge)$('session-info').append(simBadge);
+    }
+    if(info.headerCarNote){
+      const car=document.createElement('span');car.className='header-car-note';car.textContent=info.headerCarNote;$('session-info').append(car);
+    }
+    if(info.track){
+      const track=document.createElement('span');track.className='header-track';track.textContent=info.track;$('session-info').append(track);
+      if(info.trackConfig){const cfg=document.createElement('span');cfg.className='track-config-chip';cfg.textContent=info.trackConfig;$('session-info').append(cfg);}
+    }
+  }else if(meta.demo&&meta.carName&&meta.carName!==meta.name){
+    const car=document.createElement('span');car.textContent=' · '+meta.carName;$('session-info').append(car);
+  }
 }
 function renderAnalysisMenu(){
   $('all-laps').setAttribute('aria-pressed',String(allMode));

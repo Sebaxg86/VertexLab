@@ -133,8 +133,8 @@
         try{
           const result=event.data.result,id=existingId||crypto.randomUUID().replaceAll('-','');
           const meta={...result.meta,id,portableView:result.view,videoPath:result.video?'archivo local':null};
-          const info=cars[String(meta.carOrdinal)],carName=typeof info==='string'?info:info?.name||meta.name;
-          meta.carName=carName;meta.brand=brands[String(meta.carOrdinal)]||null;
+          const info=cars[String(meta.carOrdinal)],carName=typeof info==='string'?info:info?.name||meta.carName||meta.name;
+          meta.carName=carName;meta.brand=brands[String(meta.carOrdinal)]||meta.brand||VertexHomeModel.resolveBrandByName(carName,brands);
           const item={meta,laps:result.laps,file,video:result.video,url:null};
           item.preview=VertexBrowserCore.preview(item.laps,meta);sessions.set(id,item);
           if(persist&&(forceSave||$('library-save')?.checked)){try{const record=await VertexLibrary.save(file,item,progress);saved.set(id,record);}catch(error){sessions.delete(id);reject(error);return;}}
@@ -159,7 +159,7 @@
       const enrich=item=>{
         const key=String(item.carOrdinal??''),info=cars[key];
         const carName=typeof info==='string'?info:info?.name||item.carName||item.name;
-        const brand=brands[key]||(item.brand&&typeof item.brand==='object'?item.brand:null);
+        const brand=brands[key]||(item.brand&&typeof item.brand==='object'?item.brand:null)||VertexHomeModel.resolveBrandByName(carName,brands);
         return {...item,carName,brand};
       };
       const catalog=new Map([...saved].map(([id,item])=>[id,enrich({...item.meta,preview:item.preview,availability:{local:true,cloud:false}})]));
@@ -193,8 +193,8 @@
         const meta=VertexBrowserCore.metadata(JSON.parse(parts.metaText));
         Object.assign(meta,record.meta,{id,videoPath:parts.videoFile?'archivo local':null});
         const [cars,brands]=await catalogs();
-        const info=cars[String(meta.carOrdinal)],carName=typeof info==='string'?info:info?.name||meta.name;
-        meta.carName=carName;meta.brand=brands[String(meta.carOrdinal)]||null;
+        const info=cars[String(meta.carOrdinal)],carName=typeof info==='string'?info:info?.name||meta.carName||meta.name;
+        meta.carName=carName;meta.brand=brands[String(meta.carOrdinal)]||meta.brand||VertexHomeModel.resolveBrandByName(carName,brands);
         const builder=new VertexBrowserCore.LapBuilder();
         for(const line of parts.telemetryText.split('\n')){if(line.trim())builder.push(JSON.parse(line));}
         const laps=builder.finish();
@@ -212,8 +212,8 @@
         if(cloudItem){
           const opened=await VertexCloud.openCloudSession(cloudItem,progress=>{const el=document.querySelector('.session-loading-card>span');if(el)el.textContent=progress.phase+' · '+progress.percent+'%';});
           const [cars,brands]=await catalogs();
-          const info=cars[String(opened.meta.carOrdinal)],carName=typeof info==='string'?info:info?.name||opened.meta.name;
-          opened.meta.carName=carName;opened.meta.brand=brands[String(opened.meta.carOrdinal)]||null;
+          const info=cars[String(opened.meta.carOrdinal)],carName=typeof info==='string'?info:info?.name||opened.meta.carName||opened.meta.name;
+          opened.meta.carName=carName;opened.meta.brand=brands[String(opened.meta.carOrdinal)]||opened.meta.brand||VertexHomeModel.resolveBrandByName(carName,brands);
           sessions.set(id,{meta:opened.meta,laps:opened.laps,file:null,video:null,cloudVideo:opened.cloudVideo,url:null,preview:cloudItem.preview});
         }
       }
@@ -289,7 +289,7 @@
     const brand=brands[String(demo.carOrdinal)]||null;
     const info=cars[String(demo.carOrdinal)];
     const carName=typeof info==='string'?info:info?.name||demo.carName;
-    if(brand)headerBrands.set(demo.carOrdinal,brand);
+    if(brand)headerBrands.set(VertexHomeModel.brandKey({carOrdinal:demo.carOrdinal,carName}),brand);
     liveCarMemory={ordinal:demo.carOrdinal,name:carName,carClass:demo.carClass,carPI:demo.carPI,brand};
     openLiveView();
     document.body.classList.remove('live-offline');
