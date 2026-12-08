@@ -642,8 +642,8 @@ body:not(.live-view) .pedal-track i {
 
 .steering-g-body {
   display: grid;
-  grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr);
-  gap: 8px;
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, .88fr);
+  gap: 7px;
   align-items: stretch;
   min-width: 0;
   min-height: 0;
@@ -659,11 +659,13 @@ body:not(.live-view) .pedal-track i {
   gap: 6px;
   min-width: 0;
   min-height: 0;
+  padding-left: 7px;
+  border-left: 1px solid #2b232d;
 }
 
 .steering-g-instrument .wheel-display svg {
-  width: clamp(60px, 7.6vh, 84px);
-  height: clamp(60px, 7.6vh, 84px);
+  width: clamp(56px, 7.2vh, 80px);
+  height: clamp(56px, 7.2vh, 80px);
   max-width: 100%;
   max-height: 100%;
 }
@@ -672,7 +674,7 @@ body:not(.live-view) .pedal-track i {
   height: 20px;
   line-height: 20px;
   font-family: RaceNumbers, Consolas, monospace;
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 600;
   color: #f0dae2;
   font-variant-numeric: tabular-nums;
@@ -685,8 +687,6 @@ body:not(.live-view) .pedal-track i {
   gap: 4px;
   min-width: 0;
   min-height: 0;
-  padding-left: 8px;
-  border-left: 1px solid #2b232d;
   align-items: center;
 }
 
@@ -701,15 +701,15 @@ body:not(.live-view) .pedal-track i {
 }
 
 .steering-g-instrument .g-display svg {
-  width: clamp(58px, 6.8vh, 76px);
-  height: clamp(58px, 6.8vh, 76px);
+  width: clamp(54px, 6.5vh, 74px);
+  height: clamp(54px, 6.5vh, 74px);
   max-width: 100%;
   max-height: 100%;
 }
 
 .steering-g-instrument .g-display > output {
   font-family: RaceNumbers, Consolas, monospace;
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: 600;
   line-height: 18px;
   min-inline-size: 5.5ch;
@@ -754,7 +754,7 @@ body:not(.live-view) .pedal-track i {
 
 .steering-g-instrument .g-values b {
   font-family: RaceNumbers, Consolas, monospace;
-  font-size: clamp(10.5px, .82vw, 13.5px);
+  font-size: clamp(10px, .78vw, 13px);
   font-weight: 600;
   line-height: 1.15;
   color: #f4eef2;
@@ -764,24 +764,24 @@ body:not(.live-view) .pedal-track i {
 
 @media (min-width: 601px) {
   body:not(.live-view) .instrument-grid {
-    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.45fr) minmax(0, 1.35fr) minmax(0, 1.85fr);
+    grid-template-columns: minmax(0, 1.28fr) minmax(0, 1.72fr) minmax(0, 1.3fr) minmax(0, 1.65fr);
     grid-template-rows: minmax(0, 1fr);
   }
-  body:not(.live-view) .inputs-instrument {
+  body:not(.live-view) .steering-g-instrument {
     grid-column: 1;
     grid-row: 1;
     display: grid;
     grid-template-rows: auto minmax(0, 1fr);
-    padding: 8px 8px;
-    gap: 5px;
+    padding: 8px 7px;
+    gap: 4px;
   }
-  body:not(.live-view) .steering-g-instrument {
+  body:not(.live-view) .inputs-instrument {
     grid-column: 2;
     grid-row: 1;
     display: grid;
     grid-template-rows: auto minmax(0, 1fr);
     padding: 8px 8px;
-    gap: 4px;
+    gap: 5px;
   }
   body:not(.live-view) .steering-g-instrument .wheel-display {
     grid-template-rows: auto auto;
@@ -789,34 +789,34 @@ body:not(.live-view) .pedal-track i {
     gap: 8px;
   }
   body:not(.live-view) .steering-g-instrument .wheel-display svg {
-    width: clamp(60px, 7.6vh, 84px);
-    height: clamp(60px, 7.6vh, 84px);
+    width: clamp(56px, 7.2vh, 80px);
+    height: clamp(56px, 7.2vh, 80px);
   }
   body:not(.live-view) .steering-g-instrument .wheel-display output {
     height: 20px;
     line-height: 20px;
-    font-size: 14px;
+    font-size: 13.5px;
   }
   body:not(.live-view) .steering-g-instrument .g-display {
     grid-template-rows: minmax(0, 1fr) 18px;
     gap: 1px;
   }
   body:not(.live-view) .steering-g-instrument .g-display svg {
-    width: clamp(58px, 6.8vh, 76px);
-    height: clamp(58px, 6.8vh, 76px);
+    width: clamp(54px, 6.5vh, 74px);
+    height: clamp(54px, 6.5vh, 74px);
   }
   body:not(.live-view) .steering-g-instrument .g-display > output {
-    font-size: 15px;
+    font-size: 14.5px;
     line-height: 18px;
   }
   body:not(.live-view) .steering-g-instrument .g-values {
     grid-row: auto;
-    gap: 4px;
+    gap: 3px;
   }
   body:not(.live-view) .steering-g-instrument .g-values span {
     padding: 3px 2px;
-    font-size: 8.5px;
-    letter-spacing: .3px;
+    font-size: 8px;
+    letter-spacing: .2px;
     gap: 1px;
   }
   body:not(.live-view) .steering-g-instrument .g-values span em {
@@ -824,55 +824,58 @@ body:not(.live-view) .pedal-track i {
   }
   body:not(.live-view) .steering-g-instrument .g-values span::before {
     content: attr(data-short);
-    font-size: 8.5px;
-    letter-spacing: .5px;
+    font-size: 8px;
+    letter-spacing: .4px;
     line-height: 1.1;
   }
   body:not(.live-view) .steering-g-instrument .g-values b {
-    font-size: clamp(10.5px, .82vw, 13.5px);
+    font-size: clamp(10px, .78vw, 13px);
   }
   body:not(.live-view) .rev-instrument { grid-column: 3; grid-row: 1; }
   body:not(.live-view) .tire-instrument { grid-column: 4; grid-row: 1; }
 }
 
 @media (min-width: 601px) and (max-width: 1450px) {
-  body:not(.live-view) .inputs-instrument,
-  body:not(.live-view) .steering-g-instrument { padding: 7px 6px; }
+  body:not(.live-view) .steering-g-instrument { padding: 7px 5px; }
+  body:not(.live-view) .steering-g-instrument h3 { font-size: 10.5px; letter-spacing: .7px; }
+  body:not(.live-view) .inputs-instrument { padding: 7px 6px; }
   body:not(.live-view) .inputs-body { gap: 5px; }
   body:not(.live-view) .pedal-bars { gap: 3px; }
   body:not(.live-view) .pedal-col { width: 20px; }
   body:not(.live-view) .pedal-col output { font-size: 9px; }
   body:not(.live-view) .pedal-track { width: 8px; }
   body:not(.live-view) .pedal-col span { font-size: 8.5px; }
-  body:not(.live-view) .steering-g-body { gap: 5px; }
-  body:not(.live-view) .steering-g-instrument .g-section { padding-left: 5px; }
-  body:not(.live-view) .steering-g-instrument .wheel-display svg { width: 54px; height: 54px; }
-  body:not(.live-view) .steering-g-instrument .wheel-display output { font-size: 12px; }
-  body:not(.live-view) .steering-g-instrument .g-display svg { width: 54px; height: 54px; }
-  body:not(.live-view) .steering-g-instrument .g-display > output { font-size: 13px; }
-  body:not(.live-view) .steering-g-instrument .g-values { gap: 3px; }
-  body:not(.live-view) .steering-g-instrument .g-values b { font-size: 10px; }
+  body:not(.live-view) .steering-g-body { gap: 4px; }
+  body:not(.live-view) .steering-g-instrument .wheel-display { padding-left: 4px; gap: 6px; }
+  body:not(.live-view) .steering-g-instrument .wheel-display svg { width: 46px; height: 46px; }
+  body:not(.live-view) .steering-g-instrument .wheel-display output { font-size: 11px; }
+  body:not(.live-view) .steering-g-instrument .g-display svg { width: 48px; height: 48px; }
+  body:not(.live-view) .steering-g-instrument .g-display > output { font-size: 12.5px; }
+  body:not(.live-view) .steering-g-instrument .g-values { gap: 2px; }
+  body:not(.live-view) .steering-g-instrument .g-values span { padding: 2px 1px; }
+  body:not(.live-view) .steering-g-instrument .g-values b { font-size: 9.2px; }
   body:not(.live-view) .rev-instrument { padding: 7px 6px; }
   body:not(.live-view) .rev-display { gap: 6px; }
   body:not(.live-view) .gear-block { padding-inline: 2px; }
-  body:not(.live-view) .gear-block output { font-size: 42px; }
-  body:not(.live-view) .rpm-block > output { font-size: 19px; }
-  body:not(.live-view) .speed-readout > output { font-size: 23px; }
-  body:not(.live-view) .speed-readout > small { font-size: 9px; }
-  body:not(.live-view) .tire-instrument { padding: 7px 6px; }
-  body:not(.live-view) .tire-tile { grid-template-columns: 20px minmax(0, 1fr); gap: 0 4px; padding: 3px 4px; }
-  body:not(.live-view) .tire-tile > svg { width: 20px; height: 42px; }
-  body:not(.live-view) .tire-info > output { font-size: 18px; }
-  body:not(.live-view) .tire-info > small { font-size: 11px; }
+  body:not(.live-view) .gear-block output { font-size: 40px; }
+  body:not(.live-view) .rpm-block > output { font-size: 18px; }
+  body:not(.live-view) .speed-readout > output { font-size: 22px; }
+  body:not(.live-view) .speed-readout > small { font-size: 8.5px; }
+  body:not(.live-view) .tire-instrument { padding: 7px 5px; }
+  body:not(.live-view) .tire-grid { gap: 4px; }
+  body:not(.live-view) .tire-tile { grid-template-columns: 16px minmax(0, 1fr); gap: 0 3px; padding: 3px 3px; }
+  body:not(.live-view) .tire-tile > svg { width: 16px; height: 38px; }
+  body:not(.live-view) .tire-info > output { font-size: 16px; }
+  body:not(.live-view) .tire-info > small { font-size: 10px; }
 }
 
 @media (min-width: 781px) {
   body.live-view .instrument-grid {
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.25fr) minmax(0, 1.2fr);
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.45fr) minmax(0, 1.1fr);
     grid-template-rows: minmax(220px, 1.1fr) minmax(220px, 1fr);
   }
-  body.live-view .inputs-instrument { grid-column: 1; grid-row: 2; display: grid; grid-template-rows: auto minmax(0, 1fr); padding: 14px; gap: 10px; }
-  body.live-view .steering-g-instrument { grid-column: 2; grid-row: 2; display: grid; grid-template-rows: auto minmax(0, 1fr); padding: 14px; gap: 10px; }
+  body.live-view .steering-g-instrument { grid-column: 1; grid-row: 2; display: grid; grid-template-rows: auto minmax(0, 1fr); padding: 14px; gap: 10px; }
+  body.live-view .inputs-instrument { grid-column: 2; grid-row: 2; display: grid; grid-template-rows: auto minmax(0, 1fr); padding: 14px; gap: 10px; }
   body.live-view .tire-instrument { grid-column: 3; grid-row: 2; }
   body.live-view .inputs-body { gap: 12px; }
   body.live-view .pedal-bars { gap: 9px; }
@@ -880,17 +883,17 @@ body:not(.live-view) .pedal-track i {
   body.live-view .pedal-col output { font-size: 13px; }
   body.live-view .pedal-track { width: 14px; }
   body.live-view .pedal-col span { font-size: 11px; }
-  body.live-view .steering-g-body { gap: 12px; }
-  body.live-view .steering-g-instrument .g-section { padding-left: 12px; gap: 8px; }
-  body.live-view .steering-g-instrument .wheel-display { grid-template-rows: auto auto; align-content: center; gap: 10px; }
-  body.live-view .steering-g-instrument .wheel-display svg { width: clamp(92px, 14vh, 145px); height: clamp(92px, 14vh, 145px); }
-  body.live-view .steering-g-instrument .wheel-display output { height: 26px; line-height: 26px; font-size: 17px; }
+  body.live-view .steering-g-body { gap: 10px; }
+  body.live-view .steering-g-instrument .g-section { gap: 8px; }
+  body.live-view .steering-g-instrument .wheel-display { grid-template-rows: auto auto; align-content: center; gap: 10px; padding-left: 10px; }
+  body.live-view .steering-g-instrument .wheel-display svg { width: clamp(86px, 13vh, 136px); height: clamp(86px, 13vh, 136px); }
+  body.live-view .steering-g-instrument .wheel-display output { height: 26px; line-height: 26px; font-size: 16.5px; }
   body.live-view .steering-g-instrument .g-display { grid-template-rows: minmax(0, 1fr) 24px; gap: 4px; }
-  body.live-view .steering-g-instrument .g-display svg { width: clamp(86px, 13vh, 135px); height: clamp(86px, 13vh, 135px); }
-  body.live-view .steering-g-instrument .g-display > output { font-size: 20px; line-height: 24px; }
-  body.live-view .steering-g-instrument .g-values { gap: 8px; }
-  body.live-view .steering-g-instrument .g-values span { padding: 6px 5px; font-size: 10px; letter-spacing: .8px; gap: 2px; }
-  body.live-view .steering-g-instrument .g-values b { font-size: 16px; }
+  body.live-view .steering-g-instrument .g-display svg { width: clamp(82px, 12.5vh, 130px); height: clamp(82px, 12.5vh, 130px); }
+  body.live-view .steering-g-instrument .g-display > output { font-size: 19px; line-height: 24px; }
+  body.live-view .steering-g-instrument .g-values { gap: 6px; }
+  body.live-view .steering-g-instrument .g-values span { padding: 6px 4px; font-size: 9.5px; letter-spacing: .6px; gap: 2px; }
+  body.live-view .steering-g-instrument .g-values b { font-size: 15px; }
 }
 
 @media (max-width: 780px) {

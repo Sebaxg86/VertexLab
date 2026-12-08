@@ -54,6 +54,15 @@
       <section id="instant-dashboard" class="instant-dashboard" aria-label="Indicadores del instante observado">
         <div class="instant-heading"><h2>Al volante</h2><span id="instant-source">En vivo</span><small id="instant-note">Esperando datos de conducción</small><label class="driving-lap-picker" title="Vuelta de referencia de Al volante"><select id="reference" aria-label="Vuelta de referencia de Al volante"></select></label></div>
         <div class="instrument-grid">
+          <article class="instrument g-instrument steering-g-instrument" aria-label="Dirección y fuerzas G"><h3>DIRECCIÓN Y FUERZAS G</h3>
+            <div class="steering-g-body">
+              <div class="g-section">
+                <div class="g-display"><svg viewBox="0 0 140 140" role="img" aria-label="Aceleración lateral y longitudinal, escala de dos G"><circle cx="70" cy="70" r="55" class="g-ring"/><circle cx="70" cy="70" r="27.5" class="g-ring"/><path d="M15 70h110M70 15v110" class="g-axis"/><text x="76" y="21">2G</text><text x="76" y="48">1G</text><circle id="g-point" cx="70" cy="70" r="5"/></svg><output id="g-total">—</output></div>
+                <div class="g-values"><span data-short="Lat" title="Aceleración lateral"><em>Lateral</em><b id="g-lateral">—</b></span><span data-short="Long" title="Aceleración longitudinal"><em>Longitudinal</em><b id="g-longitudinal">—</b></span></div>
+              </div>
+              <div class="wheel-display"><svg id="steering-icon" viewBox="0 0 120 120" role="img" aria-label="Ángulo de dirección"><defs><linearGradient id="wheel-finish" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#e1e4eb"/><stop offset=".5" stop-color="#818895"/><stop offset="1" stop-color="#bdc4d0"/></linearGradient></defs><circle cx="60" cy="60" r="55" class="wheel-guide"/><path d="M60 1v7M1 60h7M112 60h7" class="wheel-reference"/><g id="steering-wheel"><g transform="scale(5)" fill="url(#wheel-finish)"><path d="M17 3.34a10 10 0 1 1 -15 8.66l.005 -.324a10 10 0 0 1 14.995 -8.336m-13 8.66a8 8 0 0 0 7 7.937v-5.107a3 3 0 0 1 -1.898 -2.05l-5.07 -1.504q -.031 .36 -.032 .725m15.967 -.725l-5.069 1.503a3 3 0 0 1 -1.897 2.051v5.108a8 8 0 0 0 6.985 -8.422zm-11.967 -6.204a8 8 0 0 0 -3.536 4.244l4.812 1.426a3 3 0 0 1 5.448 0l4.812 -1.426a8 8 0 0 0 -11.536 -4.244"/></g><path d="M55 11h10" stroke="#ff4657" stroke-width="5" stroke-linecap="round"/><circle cx="60" cy="60" r="5" fill="#252832"/><circle cx="60" cy="60" r="2" fill="#ff4657"/></g></svg><output id="steering-value">—</output></div>
+            </div>
+          </article>
           <article class="instrument inputs-instrument" aria-label="Pedales y gráfica de acelerador y freno"><h3>PEDALES</h3>
             <div class="inputs-body">
               <div class="input-trace-wrap"><canvas id="input-trace" aria-label="Gráfica en tiempo real de acelerador y freno"></canvas></div>
@@ -61,15 +70,6 @@
                 <div id="pedal-clutch-col" class="pedal-col clutch-pedal" hidden><output id="instant-clutch-value">—</output><div class="pedal-track"><i id="instant-clutch"></i></div><span title="Embrague">EMB</span></div>
                 <div class="pedal-col brake-pedal"><output id="instant-brake-value">—</output><div class="pedal-track"><i id="instant-brake"></i></div><span title="Freno">FRE</span></div>
                 <div class="pedal-col throttle-pedal"><output id="instant-throttle-value">—</output><div class="pedal-track"><i id="instant-throttle"></i></div><span title="Acelerador">ACE</span></div>
-              </div>
-            </div>
-          </article>
-          <article class="instrument g-instrument steering-g-instrument" aria-label="Dirección y fuerzas G"><h3>DIRECCIÓN Y FUERZAS G</h3>
-            <div class="steering-g-body">
-              <div class="wheel-display"><svg id="steering-icon" viewBox="0 0 120 120" role="img" aria-label="Ángulo de dirección"><defs><linearGradient id="wheel-finish" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#e1e4eb"/><stop offset=".5" stop-color="#818895"/><stop offset="1" stop-color="#bdc4d0"/></linearGradient></defs><circle cx="60" cy="60" r="55" class="wheel-guide"/><path d="M60 1v7M1 60h7M112 60h7" class="wheel-reference"/><g id="steering-wheel"><g transform="scale(5)" fill="url(#wheel-finish)"><path d="M17 3.34a10 10 0 1 1 -15 8.66l.005 -.324a10 10 0 0 1 14.995 -8.336m-13 8.66a8 8 0 0 0 7 7.937v-5.107a3 3 0 0 1 -1.898 -2.05l-5.07 -1.504q -.031 .36 -.032 .725m15.967 -.725l-5.069 1.503a3 3 0 0 1 -1.897 2.051v5.108a8 8 0 0 0 6.985 -8.422zm-11.967 -6.204a8 8 0 0 0 -3.536 4.244l4.812 1.426a3 3 0 0 1 5.448 0l4.812 -1.426a8 8 0 0 0 -11.536 -4.244"/></g><path d="M55 11h10" stroke="#ff4657" stroke-width="5" stroke-linecap="round"/><circle cx="60" cy="60" r="5" fill="#252832"/><circle cx="60" cy="60" r="2" fill="#ff4657"/></g></svg><output id="steering-value">—</output></div>
-              <div class="g-section">
-                <div class="g-display"><svg viewBox="0 0 140 140" role="img" aria-label="Aceleración lateral y longitudinal, escala de dos G"><circle cx="70" cy="70" r="55" class="g-ring"/><circle cx="70" cy="70" r="27.5" class="g-ring"/><path d="M15 70h110M70 15v110" class="g-axis"/><text x="76" y="21">2G</text><text x="76" y="48">1G</text><circle id="g-point" cx="70" cy="70" r="5"/></svg><output id="g-total">—</output></div>
-                <div class="g-values"><span data-short="Lat" title="Aceleración lateral"><em>Lateral</em><b id="g-lateral">—</b></span><span data-short="Long" title="Aceleración longitudinal"><em>Longitudinal</em><b id="g-longitudinal">—</b></span></div>
               </div>
             </div>
           </article>
