@@ -33,7 +33,7 @@ class ConnectRuntime(Runtime):
             config.values['dataPath'],
             obs,
             ownership_path=config.path.parent/'obs-owned.json',
-            sim_source=config.values.get('simSource', 'auto'),
+            sim_source=config.values.get('simSource', SIM_IRACING),
             iracing_config=iracing_config,
         )
         self.recorder.auto = False
@@ -77,7 +77,7 @@ class ConnectRuntime(Runtime):
 
     def ready(self):
         obs = self.recorder.obs
-        sim_source = self.config.values.get('simSource', 'auto')
+        sim_source = self.config.values.get('simSource', SIM_IRACING)
         udp_ok = sim_source == SIM_IRACING or not self.live['udpError']
         return self.config.values['complete'] and udp_ok and (self.config.values['telemetryOnly'] or (obs.enabled and obs.ws is not None))
 
@@ -92,7 +92,7 @@ class ConnectRuntime(Runtime):
                 self.setup_error = str(error)
         self.recorder.auto = self.ready() and self.config.values['auto']
         self.recorder.mode = 'armed' if self.recorder.auto else 'idle'
-        sim_source = self.config.values.get('simSource', 'auto')
+        sim_source = self.config.values.get('simSource', SIM_IRACING)
         if sim_source in ('auto', SIM_FH6):
             self.bind_udp(self.udp_port)
         if sim_source in ('auto', SIM_IRACING):
@@ -141,7 +141,7 @@ class ConnectRuntime(Runtime):
                                  iracingConfirmed=self.iracing_confirmed,
                                  iracingConnected=iracing_connected,
                                  simConnected=forza_connected or iracing_connected,
-                                 simSource=self.config.values.get('simSource', 'auto'),
+                                 simSource=self.config.values.get('simSource', SIM_IRACING),
                                  activeSim=result.get('activeSim'),
                                  reconcileIbt=bool(self.config.values.get('reconcileIbt', True)),
                                  iracingIni=self._iracing_ini_status(),

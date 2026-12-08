@@ -1,8 +1,8 @@
 /* Read-only presentation states; capture authorization remains on the service. */
 (function(root){
  function simLabelFor(simSource){
-  if(simSource==='iracing')return 'iRacing';
   if(simSource==='fh6')return 'Forza';
+  if(simSource==='iracing')return 'iRacing';
   return 'tu simulador';
  }
  function readiness(forza,obs,only,externalRecording=false,simLabel='Forza'){

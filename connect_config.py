@@ -55,7 +55,7 @@ class ConnectConfig:
         self.values = dict(version=1, complete=False, udpPort=5301, obsPort=4455,
                            telemetryOnly=False, auto=True, obsSecret='',
                            dataPath=str(resolved_default),
-                           simSource='auto', iracingTelemetryDir='',
+                           simSource='iracing', iracingTelemetryDir='',
                            iracingReplayDir='', reconcileIbt=True,
                            obsSceneIracing='', obsSceneFh6='')
         if self.path.exists():
@@ -63,6 +63,9 @@ class ConnectConfig:
             if saved.get('version') != 1:
                 raise ValueError('Configuración de VertexConnect no compatible')
             self.values.update({k: v for k, v in saved.items() if k in self.values})
+            if 'simSource' not in saved and saved.get('complete'):
+                # Existing pre-multi-sim installations were Forza Horizon 6 setups.
+                self.values['simSource'] = 'fh6'
             saved_data = Path(self.values['dataPath'])
             if (
                 saved_data == legacy_default

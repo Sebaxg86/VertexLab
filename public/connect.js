@@ -56,31 +56,31 @@ function populateSceneSelect(selectEl,scenes,boundValue,suggestedName){
  selectEl.value=currentVal;
 }
 
+function activeUiSim(c){
+ return c?.simSource==='fh6'?'fh6':'iracing';
+}
+
 function renderIracingIni(ini,locked){
  const card=el('iracing-ini-card');
  const statusEl=el('iracing-ini-status');
- const detailEl=el('iracing-ini-detail');
  const fixBtn=el('fix-iracing-ini');
  const badge=el('iracing-ini-badge');
  if(!ini||!ini.exists){
   card.dataset.tone='gray';
-  statusEl.textContent='app.ini no detectado aún';
-  detailEl.textContent='Abre iRacing una vez para crear Documents\\iRacing\\app.ini.';
+  statusEl.textContent='Telemetría en disco · Pendiente';
   fixBtn.hidden=true;
   badge.hidden=true;
   return;
  }
  if(ini.ready){
   card.dataset.tone='green';
-  statusEl.textContent='irsdkAutoLogDisk=1 activo';
-  detailEl.textContent='Telemetría .ibt automática: GPS, gomas y slip 60 Hz.';
+  statusEl.textContent='Telemetría en disco';
   fixBtn.hidden=true;
   badge.hidden=false;
   return;
  }
  card.dataset.tone='yellow';
- statusEl.textContent='irsdkAutoLogDisk=0 (desactivado)';
- detailEl.textContent='Actívalo en 1 clic para GPS, temperaturas de gomas y slip.';
+ statusEl.textContent='Telemetría en disco · Desactivada';
  fixBtn.hidden=false;
  fixBtn.disabled=locked;
  badge.hidden=true;
@@ -95,7 +95,7 @@ function renderObsAudit(c,only,locked){
  audit.hidden=only||!connected||!setup;
  if(audit.hidden)return;
 
- const simSource=c.simSource||'auto';
+ const simSource=activeUiSim(c);
  const bound={iracing:c.obsSceneIracing||'',fh6:c.obsSceneFh6||''};
  const summary=VertexConnectModel.obsSetupSummary(setup,simSource,bound);
  if(!summary)return;
@@ -114,14 +114,13 @@ function renderObsAudit(c,only,locked){
  el('obs-scene-badge').textContent=summary.sceneBadge;
  el('obs-scene-badge').title=summary.sceneDetail;
 
- const showIr=simSource==='auto'||simSource==='iracing';
- const showFh=simSource==='auto'||simSource==='fh6';
- el('obs-scene-iracing-wrap').hidden=!showIr;
- el('obs-scene-fh6-wrap').hidden=!showFh;
- el('obs-scene-bindings').classList.toggle('single',!(showIr&&showFh));
+ const isFh6=simSource==='fh6';
+ el('obs-scene-iracing-wrap').hidden=isFh6;
+ el('obs-scene-fh6-wrap').hidden=!isFh6;
+ el('obs-scene-bindings').classList.add('single');
 
  const createBtn=el('create-obs-scene');
- createBtn.textContent=simSource==='iracing'?'+ Escena iRacing':simSource==='fh6'?'+ Escena Forza':'+ Crear escenas';
+ createBtn.textContent=isFh6?'+ Crear escena Forza':'+ Crear escena iRacing';
  createBtn.disabled=locked||!!state.obs.externalRecording;
 
  const scenes=Array.isArray(setup.scenes)?setup.scenes:[];
@@ -138,8 +137,9 @@ function renderObsAudit(c,only,locked){
 function render(){
  if(!state?.connect)return;
  const c=state.connect;
- const simSource=c.simSource||'auto';
- const signal=VertexConnectModel.simSignal(state,quickMode);
+ const simSource=activeUiSim(c);
+ const effectiveState=c.simSource===simSource?state:{...state,connect:{...c,simSource}};
+ const signal=VertexConnectModel.simSignal(effectiveState,quickMode);
  const connected=signal.online;
  const locked=busy||!!state.recording;
  layout();
@@ -191,7 +191,7 @@ function render(){
   item.disabled=locked||Number(item.dataset.step)>furthestStep;
  }
 
- const simName=simSource==='iracing'?'iRacing':simSource==='fh6'?'Forza Horizon 6':'iRacing + Forza 6';
+ const simName=simSource==='fh6'?'Forza Horizon 6':'iRacing';
  el('ready-forza').textContent=connected?`${simName} · conectado`:`${simName} · listo`;
  const fmtLabel=state.obs.setup?.recFormat==='hybrid_mp4'?' · Hybrid MP4':'';
  el('ready-video').textContent=only?'Solo telemetría':externalObs?'OBS ocupado (detén grabación)':state.obs.connected?`Video + telemetría${fmtLabel}`:'OBS pendiente';
@@ -281,7 +281,7 @@ el('fix-obs-output').onclick=action(async()=>{
  await request('connect/obs-fix-output',{});
 });
 el('create-obs-scene').onclick=action(async()=>{
- const simSource=state?.connect?.simSource||'auto';
+ const simSource=activeUiSim(state?.connect);
  lastSceneSig='';
  await request('connect/obs-scene',{action:'create',sim:simSource});
 });

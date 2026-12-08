@@ -38,6 +38,9 @@ class ConnectTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.config = ConnectConfig(Path(self.tmp.name)/'settings/connect.json', Path(self.tmp.name)/'sessions')
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as free_udp:
+            free_udp.bind(('127.0.0.1', 0))
+            self.config.values['udpPort'] = free_udp.getsockname()[1]
         self.obs = CompanionOBS()
         self.runtime = ConnectRuntime(self.config, self.obs)
 
@@ -46,6 +49,7 @@ class ConnectTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_last_known_vehicle_survives_pause_without_changing_raw_packet(self):
+        self.runtime.command('connect/sim', {'simSource': 'fh6'})
         self.runtime.ingest(packet(event=False, car=1009))
         original = self.runtime.status()['lastKnownCar']
         self.assertEqual(original['carClass'], 3)
@@ -59,6 +63,7 @@ class ConnectTests(unittest.TestCase):
         self.assertEqual(self.runtime.status()['lastKnownCar']['ordinal'], 1006)
 
     def test_pause_keeps_last_driving_packet_and_resume_replaces_it(self):
+        self.runtime.command('connect/sim', {'simSource': 'fh6'})
         self.runtime.ingest(packet(event=False, active=True, stamp=100))
         driving = self.runtime.status()['lastDrivingPacket']
         self.runtime.ingest(packet(event=False, active=False, car=0, stamp=200))
@@ -117,6 +122,7 @@ class ConnectTests(unittest.TestCase):
         self.assertFalse(self.runtime.status()['obs']['connected'])
 
     def forza(self):
+        self.runtime.command('connect/sim', {'simSource': 'fh6'})
         self.runtime.ingest(packet(event=False))
         self.runtime.pending.join()
         self.runtime.command('connect/forza', {})
@@ -177,6 +183,7 @@ class ConnectTests(unittest.TestCase):
             self.runtime.command('connect/forza', {})
 
     def test_udp_conflict_is_explicit_and_retry_recovers_valid_reception(self):
+        self.runtime.command('connect/sim', {'simSource': 'fh6'})
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
             if os.name == 'nt':
                 occupied.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -224,6 +231,7 @@ class ConnectTests(unittest.TestCase):
                 self.assertEqual(response.status, 200)
             with self.assertRaises(urllib.error.HTTPError):
                 post('connect/complete', {'telemetryOnly': True})
+            post('connect/sim', {'simSource': 'fh6'})
             self.runtime.ingest(packet(event=False))
             post('connect/forza', {})
             post('connect/complete', {'telemetryOnly': True, 'auto': False})
@@ -350,6 +358,18 @@ class ConnectTests(unittest.TestCase):
 
         self.runtime.command('connect/complete', {'telemetryOnly': False, 'auto': True})
         self.assertTrue(self.runtime.ready())
+
+    def test_fresh_config_defaults_to_iracing_and_migrates_legacy_forza(self):
+        self.assertEqual(self.config.values['simSource'], 'iracing')
+        legacy_path = Path(self.tmp.name) / 'legacy' / 'connect.json'
+        legacy_path.parent.mkdir(parents=True)
+        legacy_path.write_text(json.dumps({
+            'version': 1, 'complete': True, 'udpPort': 5301, 'obsPort': 4455,
+            'telemetryOnly': True, 'auto': True, 'obsSecret': '',
+            'dataPath': str(Path(self.tmp.name) / 'sessions'),
+        }), encoding='utf-8')
+        migrated = ConnectConfig(legacy_path)
+        self.assertEqual(migrated.values['simSource'], 'fh6')
 
 
 if __name__ == '__main__':
