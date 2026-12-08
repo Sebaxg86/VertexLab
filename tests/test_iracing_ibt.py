@@ -400,6 +400,34 @@ class IracingIbtTests(unittest.TestCase):
         self.assertEqual(resolve_brand(0, 'Mercedes-AMG GT3 2020')['logo'], 'brand-mercedes-amg.png')
         self.assertIsNone(resolve_brand(0, 'Dallara F3'))
 
+    def test_runtime_library_reports_available_sims_and_filters_by_sim(self):
+        from server import Runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            s_ir = '11111111111111111111111111111111'
+            s_fh = '22222222222222222222222222222222'
+            (data_dir / f'{s_ir}.json').write_text(json.dumps({
+                'id': s_ir, 'name': 'BMW M2', 'sim': 'iracing', 'carName': 'BMW M2 Racing (G87)', 'created': 200,
+            }), encoding='utf-8')
+            (data_dir / f'{s_ir}.jsonl').write_text('', encoding='utf-8')
+            (data_dir / f'{s_fh}.json').write_text(json.dumps({
+                'id': s_fh, 'name': 'FH6 Run', 'carOrdinal': 247, 'created': 100,
+            }), encoding='utf-8')
+            (data_dir / f'{s_fh}.jsonl').write_text('', encoding='utf-8')
+            rt = Runtime(data_dir, sim_source='auto')
+            try:
+                all_page = rt.sessions(offset=0, limit=12)
+                self.assertEqual(all_page['availableSims'], ['iracing', 'fh6'])
+                self.assertEqual(all_page['simCounts'], {'iracing': 1, 'fh6': 1})
+                self.assertEqual(all_page['total'], 2)
+                ir_page = rt.sessions(offset=0, limit=12, sim='iracing')
+                self.assertEqual([i['id'] for i in ir_page['items']], [s_ir])
+                self.assertEqual(ir_page['availableSims'], ['iracing', 'fh6'])
+                fh_page = rt.sessions(offset=0, limit=12, sim='fh6')
+                self.assertEqual([i['id'] for i in fh_page['items']], [s_fh])
+            finally:
+                rt.close()
+
 
 if __name__ == '__main__':
     unittest.main()

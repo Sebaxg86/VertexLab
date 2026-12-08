@@ -167,7 +167,7 @@
       const cloudItems=(globalThis.VertexCloud?.cachedSessions?.()||[]).map(enrich);
       const merged=globalThis.VertexCloudModel?VertexCloudModel.mergeLibrary([...catalog.values()],cloudItems):[...catalog.values()];
       if(showGuestDemo()&&!merged.some(item=>item.id===DEMO_ID))merged.unshift(enrich({...DEMO_ITEM}));
-      return VertexHomeModel.page(merged,query.get('offset'),query.get('limit'));
+      return VertexHomeModel.page(merged,query.get('offset'),query.get('limit'),query.get('sim'));
     }
     const [action,id]=path.split('/');
     if(action==='feature'){

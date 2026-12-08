@@ -1,10 +1,30 @@
 /* Small, shared library rules. No telemetry/video is loaded to browse sessions. */
 (function(root){
- function page(items,offset=0,limit=12){
+ function sessionSim(item){
+  return item?.sim==='iracing'?'iracing':'fh6';
+ }
+ function simDisplayName(sim){
+  if(sim==='iracing')return 'iRacing';
+  if(sim==='fh6')return 'Forza Horizon 6';
+  return sim||'Simulador';
+ }
+ function librarySims(items){
+  const simCounts={};
+  for(const item of items||[]){
+   const key=sessionSim(item);
+   simCounts[key]=(simCounts[key]||0)+1;
+  }
+  const availableSims=['iracing','fh6'].filter(key=>(simCounts[key]||0)>0);
+  return {simCounts,availableSims};
+ }
+ function page(items,offset=0,limit=12,sim=null){
   const ordered=[...items].sort((a,b)=>(b.created||0)-(a.created||0)||String(a.id).localeCompare(String(b.id)));
+  const {simCounts,availableSims}=librarySims(ordered);
+  const activeSim=sim==='iracing'||sim==='fh6'?sim:null;
+  const filtered=activeSim?ordered.filter(item=>sessionSim(item)===activeSim):ordered;
   offset=Math.max(0,Math.trunc(Number(offset)||0));limit=Math.max(1,Math.min(48,Math.trunc(Number(limit)||12)));
-  const end=Math.min(ordered.length,offset+limit);
-  return {items:ordered.slice(offset,end),total:ordered.length,nextOffset:end<ordered.length?end:null};
+  const end=Math.min(filtered.length,offset+limit);
+  return {items:filtered.slice(offset,end),total:filtered.length,nextOffset:end<filtered.length?end:null,simCounts,availableSims};
  }
  function windowRange(count,scroll,height,rowHeight=112,overscan=3){
   const start=Math.max(0,Math.min(count,Math.floor(Math.max(0,scroll)/rowHeight)-overscan));
@@ -149,5 +169,5 @@
   for(const [re,entry] of matchers)if(re.test(carName))return entry;
   return null;
  }
- const api={page,windowRange,availability,actions,snapTop,classLabel,sessionTypeLabel,trackDisplay,sessionPresentation,brandKey,resolveBrandByName};root.VertexHomeModel=api;if(typeof module!=='undefined')module.exports=api;
+ const api={page,windowRange,availability,actions,snapTop,classLabel,sessionSim,simDisplayName,librarySims,sessionTypeLabel,trackDisplay,sessionPresentation,brandKey,resolveBrandByName};root.VertexHomeModel=api;if(typeof module!=='undefined')module.exports=api;
 })(globalThis);

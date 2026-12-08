@@ -93,3 +93,35 @@ test('iRacing sessions present structured car title, circuit+layout, localized s
  assert.equal(resolveBrandByName('Dallara F3',brands),null);
  assert.notEqual(brandKey({carOrdinal:0,carName:'BMW M2 Racing (G87)'}),brandKey({carOrdinal:0,carName:'Toyota GR86'}));
 });
+
+test('library paging reports availableSims and filters by simulator only when requested',()=>{
+ const {page}=require('../public/home-model.js');
+ const iracingOnly=[
+  {id:'a',sim:'iracing',created:10},
+  {id:'b',sim:'iracing',created:20},
+ ];
+ const p1=page(iracingOnly,0,12);
+ assert.deepEqual(p1.availableSims,['iracing']);
+ assert.deepEqual(p1.simCounts,{iracing:2});
+ assert.equal(p1.total,2);
+
+ const mixed=[
+  {id:'a',sim:'iracing',created:10},
+  {id:'b',created:20},
+  {id:'c',sim:'iracing',created:30},
+  {id:'d',sim:'fh6',created:40},
+ ];
+ const all=page(mixed,0,12);
+ assert.deepEqual(all.availableSims,['iracing','fh6']);
+ assert.deepEqual(all.simCounts,{iracing:2,fh6:2});
+ assert.equal(all.total,4);
+
+ const onlyIr=page(mixed,0,12,'iracing');
+ assert.equal(onlyIr.total,2);
+ assert.deepEqual(onlyIr.items.map(i=>i.id),['c','a']);
+ assert.deepEqual(onlyIr.availableSims,['iracing','fh6']);
+
+ const onlyFh=page(mixed,0,12,'fh6');
+ assert.equal(onlyFh.total,2);
+ assert.deepEqual(onlyFh.items.map(i=>i.id),['d','b']);
+});

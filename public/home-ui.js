@@ -148,11 +148,59 @@ function createAvailability(item){
 const HomeLibrary=(()=>{
  const ROW=112,PAGE=12;
  let items=[],total=null,nextOffset=0,pending=null,generation=0,failed=false,renderKey='',scheduled=false,pickerLimit=12;
+ let simFilter='all',availableSims=[],simCounts={};
  const cards=new Map();
  function visiblePicker(){return !$('session-picker').hidden&&!$('session-picker').inert;}
  function renderPicker(){renderPickerSessions(items.slice(0,pickerLimit));$('picker-count').textContent=total??items.length;}
+ function renderSimFilter(){
+  const host=$('home-sim-filter');
+  if(!host)return;
+  const show=availableSims.length>=2;
+  host.hidden=!show;
+  if(!show){host.replaceChildren();return;}
+  const totalAll=Object.values(simCounts).reduce((sum,n)=>sum+(Number(n)||0),0);
+  const options=[
+   {key:'all',label:'Todos',count:totalAll},
+   ...availableSims.map(key=>({key,label:VertexHomeModel.simDisplayName(key),count:simCounts[key]||0}))
+  ];
+  host.replaceChildren();
+  for(const opt of options){
+   const btn=document.createElement('button');
+   btn.type='button';
+   btn.className='home-sim-tab';
+   btn.setAttribute('role','tab');
+   btn.setAttribute('aria-selected',String(simFilter===opt.key));
+   btn.dataset.sim=opt.key;
+   const label=document.createElement('span');label.textContent=opt.label;
+   const count=document.createElement('small');count.textContent=String(opt.count);
+   btn.append(label,count);
+   btn.onclick=()=>setSimFilter(opt.key);
+   host.append(btn);
+  }
+ }
+ function setSimFilter(next){
+  const normalized=next==='iracing'||next==='fh6'?next:'all';
+  if(normalized===simFilter)return;
+  simFilter=normalized;
+  renderSimFilter();
+  refresh();
+ }
+ function currentSimFilter(){return simFilter;}
  function changed(item){const index=items.findIndex(row=>row.id===item.id);if(index>=0)items[index]=item;cards.delete(item.id);render(true);if(visiblePicker())renderPicker();}
- function removed(id){homeExportSelection.delete(id);syncHomeExportControls();const index=items.findIndex(item=>item.id===id);if(index<0)return;items.splice(index,1);cards.delete(id);total=Math.max(0,(total||0)-1);if(nextOffset!==null)nextOffset=Math.max(0,nextOffset-1);render(true);if(visiblePicker())renderPicker();if(!items.length&&nextOffset!==null)loadMore();}
+ function removed(id){
+  homeExportSelection.delete(id);syncHomeExportControls();
+  const index=items.findIndex(item=>item.id===id);if(index<0)return;
+  const removedSim=VertexHomeModel.sessionSim(items[index]);
+  items.splice(index,1);cards.delete(id);total=Math.max(0,(total||0)-1);
+  if(nextOffset!==null)nextOffset=Math.max(0,nextOffset-1);
+  if(simCounts[removedSim]>0){
+   simCounts[removedSim]--;
+   availableSims=['iracing','fh6'].filter(key=>(simCounts[key]||0)>0);
+   if(availableSims.length<2&&simFilter!=='all'){simFilter='all';renderSimFilter();refresh();return;}
+   renderSimFilter();
+  }
+  render(true);if(visiblePicker())renderPicker();if(!items.length&&nextOffset!==null)loadMore();
+ }
  function row(item,index){
   let card=cards.get(item.id);if(card){syncHomeExportRow(card,item);return card;}
   card=document.createElement('article');card.className='home-session-row'+(item.featured?' is-featured':'')+(item.demo?' is-demo':'');card.setAttribute('role','listitem');card.dataset.id=item.id;
@@ -190,9 +238,21 @@ const HomeLibrary=(()=>{
  async function loadMore(){
   if(pending)return pending;if(nextOffset===null)return;
   const token=generation,offset=nextOffset;failed=false;
-  const task=api('library?offset='+offset+'&limit='+PAGE).then(page=>{
+  const simParam=simFilter==='all'?'':'&sim='+encodeURIComponent(simFilter);
+  const task=api('library?offset='+offset+'&limit='+PAGE+simParam).then(page=>{
    if(token!==generation)return;
-   const ids=new Set(items.map(item=>item.id));for(const item of page.items){headerBrands.set(item.carOrdinal,item.brand);if(!ids.has(item.id)){items.push(item);ids.add(item.id);}}
+   if(Array.isArray(page.availableSims)){
+    availableSims=page.availableSims;
+    simCounts=page.simCounts||{};
+    if((availableSims.length<2||!availableSims.includes(simFilter))&&simFilter!=='all'){
+     simFilter='all';
+     renderSimFilter();
+     refresh();
+     return;
+    }
+    renderSimFilter();
+   }
+   const ids=new Set(items.map(item=>item.id));for(const item of page.items){if(item.brand)headerBrands.set(VertexHomeModel.brandKey(item),item.brand);if(!ids.has(item.id)){items.push(item);ids.add(item.id);}}
    total=page.total;nextOffset=page.nextOffset;renderHeaderBrand();if(visiblePicker())renderPicker();
   }).catch(error=>{if(token===generation){failed=true;$('message').textContent=error.message;}}).finally(()=>{if(token===generation){pending=null;render(true);}});
   pending=task;render();return task;
@@ -204,7 +264,7 @@ const HomeLibrary=(()=>{
  }
  function schedule(){if(scheduled)return;scheduled=true;requestAnimationFrame(()=>{scheduled=false;render();const scroll=$('home-library-scroll');if(scroll.scrollTop+scroll.clientHeight>=items.length*ROW-ROW*2)loadMore();});}
  async function morePicker(){if(pending)return;if(pickerLimit<items.length){pickerLimit+=PAGE;renderPicker();}else if(nextOffset!==null){pickerLimit+=PAGE;await loadMore();renderPicker();}}
- return {refresh,loadMore,render,changed,removed,renderPicker,morePicker,schedule};
+ return {refresh,loadMore,render,changed,removed,renderPicker,morePicker,schedule,setSimFilter,currentSimFilter};
 })();
 function setupHome(){
  $('lab-logo').onclick=()=>transitionView(openHome);$('lab-logo').onkeydown=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();transitionView(openHome);}};
@@ -224,7 +284,8 @@ function setupHome(){
   homeSelectingAll=true;syncHomeExportControls();
   try{
    const selection=new Map();let offset=0;
-   do{const page=await api('library?offset='+offset+'&limit=48');for(const item of page.items)if(!item.demo&&VertexHomeModel.availability(item).local&&item.id!==latest?.recording)selection.set(item.id,item);offset=page.nextOffset;}while(offset!==null);
+   const simParam=HomeLibrary.currentSimFilter()==='all'?'':'&sim='+encodeURIComponent(HomeLibrary.currentSimFilter());
+   do{const page=await api('library?offset='+offset+'&limit=48'+simParam);for(const item of page.items)if(!item.demo&&VertexHomeModel.availability(item).local&&item.id!==latest?.recording)selection.set(item.id,item);offset=page.nextOffset;}while(offset!==null);
    if(homeExportMode){homeExportSelection.clear();for(const [id,item] of selection)homeExportSelection.set(id,item);homeAllSelected=true;}
   }catch(error){$('message').textContent=error.message;}
   finally{homeSelectingAll=false;syncHomeExportControls();HomeLibrary.render(true);}

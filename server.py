@@ -204,7 +204,7 @@ class Runtime:
         except FileNotFoundError:
             meta['preview'] = None
 
-    def sessions(self, offset=None, limit=None):
+    def sessions(self, offset=None, limit=None, sim=None):
         with self.lock:
             sessions = sorted([json.loads(p.read_text(encoding='utf-8')) for p in session_json_files(self.data)],
                               key=lambda s:s['created'], reverse=True)
@@ -239,6 +239,7 @@ class Runtime:
                 by_id[sid] = dict(
                     id=sid,
                     name=crow.get('name') or crow.get('car_name') or 'Sesión',
+                    sim=crow.get('sim') or SIM_FH6,
                     carName=crow.get('car_name') or car_name(crow.get('car_ordinal', 0)),
                     carOrdinal=crow.get('car_ordinal', 0),
                     carClass=crow.get('car_class'),
@@ -254,8 +255,18 @@ class Runtime:
                     cloud=cloud_info,
                 )
         ordered = sorted(by_id.values(), key=lambda s: (s.get('created') or 0, s['id']), reverse=True)
-        total = len(ordered)
-        items = ordered[offset:offset+limit]
+        sim_counts = {}
+        for entry in ordered:
+            sim_key = entry.get('sim') or SIM_FH6
+            sim_counts[sim_key] = sim_counts.get(sim_key, 0) + 1
+        available_sims = [key for key in (SIM_IRACING, SIM_FH6) if sim_counts.get(key, 0) > 0]
+        for key in sorted(sim_counts):
+            if key not in available_sims and sim_counts[key] > 0:
+                available_sims.append(key)
+        sim_filter = sim if sim in (SIM_FH6, SIM_IRACING) else None
+        filtered = [entry for entry in ordered if (entry.get('sim') or SIM_FH6) == sim_filter] if sim_filter else ordered
+        total = len(filtered)
+        items = filtered[offset:offset+limit]
         for item in items:
             if item['availability']['local'] and item['id'] in local_by_id:
                 meta = local_by_id[item['id']]
@@ -264,7 +275,13 @@ class Runtime:
                 item['brand'] = meta['brand']
                 item['preview'] = meta['preview']
         end = offset+len(items)
-        return dict(items=items, total=total, nextOffset=end if end < total else None)
+        return dict(
+            items=items,
+            total=total,
+            nextOffset=end if end < total else None,
+            simCounts=sim_counts,
+            availableSims=available_sims,
+        )
 
     def refresh_cloud_index(self):
         if not self.cloud.configured or not self.cloud.user_jwt:
@@ -825,7 +842,8 @@ def handler_for(runtime):
                     query = parse_qs(urlparse(self.path).query)
                     offset = max(0, int(query.get('offset', ['0'])[0]))
                     limit = max(1, min(48, int(query.get('limit', ['12'])[0])))
-                    return self.send(runtime.sessions(offset=offset, limit=limit))
+                    sim_filter = (query.get('sim', [''])[0] or '').strip().lower() or None
+                    return self.send(runtime.sessions(offset=offset, limit=limit, sim=sim_filter))
                 if route.startswith('/api/sessions/'):
                     return self.send(runtime.read_session(route.split('/')[-1]))
                 if route.startswith('/api/video/'):

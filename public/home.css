@@ -1063,3 +1063,76 @@ body:not(.live-view) .app-header .session-heading #session-info {
   .track-config-chip { font-size: 10px; padding: 1px 5px; }
   .sim-badge.compact-sim-badge b { font-size: 9px; padding: 2px 5px; }
 }
+
+/* Conditional multi-simulator Biblioteca switcher (only visible when 2+ sims have sessions). */
+.home-sim-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  padding: 3px;
+  margin-bottom: 14px;
+  border: 1px solid #3c2b35;
+  border-radius: 2px;
+  background: #100d12cc;
+  flex-shrink: 0;
+}
+.home-sim-filter[hidden] {
+  display: none !important;
+}
+.home-sim-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border: 1px solid transparent !important;
+  border-radius: 2px !important;
+  background: transparent !important;
+  color: #b4a1ae;
+  font-family: RaceNumbers, 'Segoe UI', sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: .5px;
+  cursor: pointer;
+  transition: background .18s, border-color .18s, color .18s, box-shadow .18s !important;
+}
+.home-sim-tab small {
+  font-family: RaceNumbers, Consolas, monospace;
+  font-size: 11px;
+  color: #8f7b89;
+  padding: 1px 5px;
+  border: 1px solid #372832;
+  border-radius: 2px;
+  background: #161118;
+  line-height: 1.15;
+}
+.home-sim-tab:hover {
+  color: #f4e6ef;
+  background: #2b141e !important;
+  border-color: #6b2f41 !important;
+}
+.home-sim-tab[aria-selected="true"] {
+  color: #fff;
+  background: linear-gradient(135deg, #4b1826, #281018) !important;
+  border-color: #ff455d !important;
+  box-shadow: 0 0 14px #ff335224, inset 0 1px #ff8a9933 !important;
+}
+.home-sim-tab[aria-selected="true"] small {
+  color: #ffd5de;
+  border-color: #9e3d52;
+  background: #36131f;
+}
+@media (max-width: 600px) {
+  .home-sim-filter {
+    display: flex;
+    width: 100%;
+    margin-bottom: 10px;
+  }
+  .home-sim-tab {
+    flex: 1;
+    padding: 6px 8px;
+    font-size: 12px;
+    gap: 5px;
+  }
+}
