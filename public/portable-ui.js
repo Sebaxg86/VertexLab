@@ -45,3 +45,37 @@ function setupPortableUI(){
     }finally{await finish();}
   });
 }
+
+function setupPaddockEmbed(){
+  if(!globalThis.VertexBrowser?.enabled || window.parent===window) return;
+  const parentOrigin=new URLSearchParams(location.search).get('paddock');
+  const trustedOrigins=['http://localhost:8787','http://127.0.0.1:8787','http://localhost:5173','https://hub.lcpceracing.com'];
+  if(!trustedOrigins.includes(parentOrigin)) return;
+  let opening=false;
+  const send=(type,detail={})=>window.parent.postMessage({type,...detail},parentOrigin);
+  window.addEventListener('message',async event=>{
+    if(event.source!==window.parent||event.origin!==parentOrigin)return;
+    if(event.data?.type==='paddock:hello'){send('vertexlab:ready');return;}
+    if(event.data?.type!=='paddock:open'||opening)return;
+    const {archive,lap}=event.data;
+    if(!(archive instanceof Blob)||!archive.size||archive.size>32*1024**2||!Number.isSafeInteger(lap))return;
+    opening=true;
+    const finish=startSessionLoading('Abriendo sesión de Paddock','Verificando telemetría');
+    try{
+      const result=await VertexBrowser.open(new File([archive],'paddock.vrtx'),progress=>{
+        document.querySelector('.session-loading-card>span').textContent=progress.phase+' · '+progress.percent+'%';
+      },{persist:false});
+      await load(result.id);
+      setSessionPicker(false);
+      const selectedLap=session.laps.find(item=>item.number===lap&&!item.partial);
+      if(!selectedLap)throw Error('La vuelta solicitada no está completa en el archivo.');
+      allMode=true;
+      selectAnalysisLap(selectedLap.id);
+      send('vertexlab:loaded',{lap});
+    }catch(error){
+      $('message').textContent=error.message;
+      send('vertexlab:error',{message:error.message});
+    }finally{opening=false;await finish();}
+  });
+  send('vertexlab:ready');
+}

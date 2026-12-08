@@ -573,3 +573,4 @@ if(initialSession)load(initialSession).catch(e=>{openLiveView();$('message').tex
 else openLiveView();
 resizeObserver.observe($('map')); resizeObserver.observe($('telemetry-scroll'));
 draw();
+setupPaddockEmbed();
