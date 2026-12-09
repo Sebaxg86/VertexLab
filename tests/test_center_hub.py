@@ -373,9 +373,9 @@ class CenterHubSyncTests(unittest.TestCase):
         session_uuid = '00000000-0000-4000-8000-000000009002'
         sample_upload_id = 'mpu/slash+plus=eq'
         state = {
-            'parts': {},
+            'multipart': {'telemetry': {}, 'archive': {}, 'video': {}},
+            'completed': {},
             'part2_failed_once': False,
-            'completed_video': None,
             'user_agents': [],
         }
 
@@ -386,23 +386,38 @@ class CenterHubSyncTests(unittest.TestCase):
                 state['user_agents'].append(self.headers.get('User-Agent'))
                 if self.path == '/api/rigs/ingest':
                     payload = json.dumps({'accepted': True, 'session_id': session_uuid}).encode()
-                elif self.path == f'/api/rigs/ingest/{session_uuid}/media/video/multipart/start':
-                    payload = json.dumps({'uploadId': sample_upload_id, 'partSize': 1024}).encode()
-                elif self.path == f'/api/rigs/ingest/{session_uuid}/media/video/multipart/complete':
-                    self.assert_parts = body
-                    ordered = sorted(body['parts'], key=lambda p: p['partNumber'])
-                    chunks = []
-                    for item in ordered:
-                        num = item['partNumber']
-                        saved = state['parts'][num]
-                        assert saved['etag'] == item['etag']
-                        chunks.append(saved['bytes'])
-                    state['completed_video'] = b''.join(chunks)
-                    payload = json.dumps({'ok': True, 'r2_key': f'video/sim-1/{session_uuid}.mp4'}).encode()
                 else:
-                    self.send_response(404)
-                    self.end_headers()
-                    return
+                    parts = self.path.strip('/').split('/')
+                    # api/rigs/ingest/<sid>/media/<kind>/multipart/(start|complete)
+                    if (
+                        len(parts) == 8
+                        and parts[:4] == ['api', 'rigs', 'ingest', session_uuid]
+                        and parts[4] == 'media'
+                        and parts[5] in state['multipart']
+                        and parts[6] == 'multipart'
+                    ):
+                        kind, action = parts[5], parts[7]
+                        if action == 'start':
+                            part_size = 1024 if kind == 'video' else 512 * 1024
+                            payload = json.dumps({'uploadId': f'{kind}:{sample_upload_id}', 'partSize': part_size}).encode()
+                        elif action == 'complete':
+                            ordered = sorted(body['parts'], key=lambda p: p['partNumber'])
+                            chunks = []
+                            for item in ordered:
+                                num = item['partNumber']
+                                saved = state['multipart'][kind][num]
+                                assert saved['etag'] == item['etag']
+                                chunks.append(saved['bytes'])
+                            state['completed'][kind] = b''.join(chunks)
+                            payload = json.dumps({'ok': True, 'r2_key': f'{kind}/sim-1/{session_uuid}'}).encode()
+                        else:
+                            self.send_response(404)
+                            self.end_headers()
+                            return
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(payload)))
@@ -414,21 +429,28 @@ class CenterHubSyncTests(unittest.TestCase):
                 data = self.rfile.read(length) if length else b''
                 state['user_agents'].append(self.headers.get('User-Agent'))
                 parsed = urllib.parse.urlparse(self.path)
-                prefix = f'/api/rigs/ingest/{session_uuid}/media/video/multipart/part/'
-                if parsed.path.startswith(prefix):
-                    part_num = int(parsed.path[len(prefix):])
+                parts = parsed.path.strip('/').split('/')
+                if (
+                    len(parts) == 9
+                    and parts[:4] == ['api', 'rigs', 'ingest', session_uuid]
+                    and parts[4] == 'media'
+                    and parts[5] in state['multipart']
+                    and parts[6:8] == ['multipart', 'part']
+                ):
+                    kind = parts[5]
+                    part_num = int(parts[8])
                     qs = urllib.parse.parse_qs(parsed.query)
-                    if qs.get('uploadId') != [sample_upload_id]:
+                    if qs.get('uploadId') != [f'{kind}:{sample_upload_id}']:
                         self.send_response(400)
                         self.end_headers()
                         return
-                    if part_num == 2 and not state['part2_failed_once']:
+                    if kind == 'video' and part_num == 2 and not state['part2_failed_once']:
                         state['part2_failed_once'] = True
                         self.send_response(503)
                         self.end_headers()
                         return
-                    etag = f'"etag-{part_num}"'
-                    state['parts'][part_num] = {'etag': etag, 'bytes': data}
+                    etag = f'"etag-{kind}-{part_num}"'
+                    state['multipart'][kind][part_num] = {'etag': etag, 'bytes': data}
                     payload = json.dumps({'partNumber': part_num, 'etag': etag}).encode()
                 else:
                     payload = json.dumps({'ok': True}).encode()
@@ -470,12 +492,12 @@ class CenterHubSyncTests(unittest.TestCase):
 
                 self.assertTrue(sync.enqueue_session(meta))
                 with patch('center_hub.shutil.which', return_value=None), patch('center_hub.time.sleep'):
-                    self.assertTrue(sync.process_pending_once())
+                    self.assertTrue(sync.process_pending_once(), f"Unexpected error: {sync.state()['lastError']}")
 
                 self.assertEqual(sync.state()['queueDepth'], 0)
                 self.assertTrue(state['part2_failed_once'])
-                self.assertEqual(len(state['parts']), 4)
-                self.assertEqual(state['completed_video'], video_bytes)
+                self.assertEqual(len(state['multipart']['video']), 4)
+                self.assertEqual(state['completed']['video'], video_bytes)
                 self.assertTrue(all(ua and ua.startswith('VertexConnect-Center/') for ua in state['user_agents']))
         finally:
             server.shutdown()
