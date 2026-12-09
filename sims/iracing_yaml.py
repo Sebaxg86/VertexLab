@@ -260,3 +260,97 @@ def extract_session_info(yaml_data):
         'sectors': sectors,
         'sessions': sessions,
     }
+
+
+def extract_official_race_result(yaml_data, session_num=None):
+    """Return official iRacing race result dict (finish, start, pole, series) or None."""
+    if not isinstance(yaml_data, dict):
+        return None
+    weekend = yaml_data.get('WeekendInfo') if isinstance(yaml_data.get('WeekendInfo'), dict) else {}
+    raw_official = weekend.get('Official')
+    if isinstance(raw_official, str):
+        is_official = raw_official.strip().lower() in ('1', 'true', 'yes')
+    else:
+        is_official = bool(raw_official) and _as_int(raw_official) != 0
+    if not is_official:
+        return None
+
+    driver_info = yaml_data.get('DriverInfo') if isinstance(yaml_data.get('DriverInfo'), dict) else {}
+    driver_idx = _as_int(driver_info.get('DriverCarIdx'))
+    if driver_idx is None or driver_idx < 0:
+        return None
+
+    session_info = yaml_data.get('SessionInfo') if isinstance(yaml_data.get('SessionInfo'), dict) else {}
+    raw_sessions = session_info.get('Sessions') if isinstance(session_info.get('Sessions'), list) else []
+    sessions = [item for item in raw_sessions if isinstance(item, dict)]
+
+    target_session = None
+    if session_num is not None:
+        wanted_num = _as_int(session_num)
+        for item in sessions:
+            if _as_int(item.get('SessionNum')) == wanted_num:
+                session_type = (_clean_str(item.get('SessionType')) or '').lower()
+                if 'race' not in session_type:
+                    return None
+                target_session = item
+                break
+        if target_session is None:
+            return None
+    else:
+        for item in reversed(sessions):
+            session_type = (_clean_str(item.get('SessionType')) or '').lower()
+            if 'race' in session_type:
+                target_session = item
+                break
+        if target_session is None:
+            return None
+
+    positions = target_session.get('ResultsPositions') if isinstance(target_session.get('ResultsPositions'), list) else []
+    finish_position = None
+    for idx, entry in enumerate(positions):
+        if not isinstance(entry, dict) or _as_int(entry.get('CarIdx')) != driver_idx:
+            continue
+        pos = _as_int(entry.get('Position'))
+        finish_position = pos if pos is not None and pos >= 1 else idx + 1
+        break
+    if finish_position is None:
+        return None
+
+    start_position = None
+    for item in sessions:
+        session_type = (_clean_str(item.get('SessionType')) or '').lower()
+        if 'qualify' not in session_type:
+            continue
+        q_positions = item.get('ResultsPositions') if isinstance(item.get('ResultsPositions'), list) else []
+        for idx, entry in enumerate(q_positions):
+            if not isinstance(entry, dict) or _as_int(entry.get('CarIdx')) != driver_idx:
+                continue
+            pos = _as_int(entry.get('Position'))
+            start_position = pos if pos is not None and pos >= 1 else idx + 1
+            break
+        if start_position is not None:
+            break
+
+    if start_position is None:
+        qual_info = yaml_data.get('QualifyResultsInfo') if isinstance(yaml_data.get('QualifyResultsInfo'), dict) else {}
+        q_results = qual_info.get('Results') if isinstance(qual_info.get('Results'), list) else []
+        zero_based = any(isinstance(r, dict) and _as_int(r.get('Position')) == 0 for r in q_results)
+        for idx, entry in enumerate(q_results):
+            if not isinstance(entry, dict) or _as_int(entry.get('CarIdx')) != driver_idx:
+                continue
+            pos = _as_int(entry.get('Position'))
+            if pos is not None:
+                start_position = pos + 1 if zero_based else max(1, pos)
+            else:
+                start_position = idx + 1
+            break
+
+    series_name = _clean_str(weekend.get('SeriesName')) or _clean_str(weekend.get('EventType'))
+    return {
+        'official': True,
+        'series_name': series_name,
+        'finish_position': finish_position,
+        'start_position': start_position,
+        'pole': start_position == 1,
+        'session_num': _as_int(target_session.get('SessionNum')),
+    }

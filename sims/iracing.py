@@ -3,7 +3,8 @@ import json
 import os
 from pathlib import Path
 
-from sims.iracing_ibt import find_matching_ibts, reconcile_session_with_ibts
+from sims.iracing_ibt import IbtFile, find_matching_ibts, reconcile_session_with_ibts
+from sims.iracing_yaml import extract_official_race_result
 from sims.iracing_replay import (
     IracingReplayWatcher,
     default_iracing_replay_dir,
@@ -201,6 +202,17 @@ class IracingAdapter:
                         os.replace(tmp_jsonl, jsonl_path)
                         updated = reconciled_meta
                         changed = True
+                    try:
+                        ibt_yaml = IbtFile(ibt_paths[-1]).yaml_data
+                        race_result = extract_official_race_result(
+                            ibt_yaml,
+                            session_num=updated.get('sessionNum'),
+                        )
+                        if race_result:
+                            updated['officialRace'] = race_result
+                            changed = True
+                    except Exception:
+                        pass
             except Exception:
                 # Never fail or discard a recorded live session if .ibt is unavailable or unreadable.
                 pass

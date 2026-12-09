@@ -12,6 +12,7 @@ from pathlib import Path
 from connect_window import WindowPlacement, WIDTH, HEIGHT
 from connect_config import ConnectConfig, default_sessions_dir
 from connect_service import ConnectRuntime
+from edition import is_center
 from server import ThreadingHTTPServer, handler_for, ROOT
 
 
@@ -110,8 +111,11 @@ def desktop(runtime, config, url):
 
     if os.name == 'nt':
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('VertexLab.Connect')
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            'VertexLab.Connect.Center' if is_center() else 'VertexLab.Connect'
+        )
 
+    app_title = 'VertexConnect Center' if is_center() else 'VertexConnect'
     window = None
     tray = None
     quitting = threading.Event()
@@ -138,7 +142,7 @@ def desktop(runtime, config, url):
             return paths[0] if paths else None
 
     webview.settings['DRAG_REGION_DIRECT_TARGET_ONLY'] = False
-    window = webview.create_window('VertexConnect', url+'/connect.html', js_api=Bridge(),
+    window = webview.create_window(app_title, url+'/connect.html', js_api=Bridge(),
                                    width=WIDTH, height=HEIGHT, x=0, y=0, min_size=(200, 100), resizable=False,
                                    frameless=True, easy_drag=False, hidden=True,
                                    background_color='#09090c')
@@ -190,12 +194,12 @@ def desktop(runtime, config, url):
         nonlocal tray
         image = Image.open(ROOT/'public/vertexlab.ico').convert('RGBA')
         try:
-            tray = pystray.Icon('VertexConnect', image, 'VertexConnect · captura local', pystray.Menu(
+            tray = pystray.Icon(app_title, image, f'{app_title} · captura local', pystray.Menu(
                 pystray.MenuItem('Abrir VertexLab', lambda *_: Bridge().open_vertexlab(),
                                 enabled=lambda _: config.values['complete'], default=True),
                 pystray.MenuItem('Configurar conexiones', show_settings),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem('Salir de VertexConnect', quit_app)))
+                pystray.MenuItem(f'Salir de {app_title}', quit_app)))
             tray.run_detached()
         except Exception:
             logging.exception('Notification icon unavailable; keeping the window open')

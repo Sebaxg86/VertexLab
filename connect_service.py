@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from connect_config import ConnectConfig, protect_password
+from edition import CENTER, current_edition
 from server import Runtime
 from sims.iracing_ini import default_iracing_app_ini, enable_iracing_auto_log, inspect_iracing_app_ini
 from sims.schema import SIM_FH6, SIM_IRACING
@@ -39,6 +40,20 @@ class ConnectRuntime(Runtime):
         self.recorder.auto = False
         self.recorder.mode = 'idle'
         self._sync_obs_scenes()
+        self.edition = current_edition()
+        self.hub_sync = None
+        if self.edition == CENTER:
+            from center_hub import CenterHubSync
+            self.hub_sync = CenterHubSync(
+                config=self.config,
+                data_dir=self.data,
+                status_provider=self.status,
+            )
+
+    def _on_session_finished(self, meta):
+        super()._on_session_finished(meta)
+        if self.hub_sync:
+            self.hub_sync.enqueue_session(meta)
 
     def _sync_obs_scenes(self):
         obs = self.recorder.obs
@@ -100,6 +115,8 @@ class ConnectRuntime(Runtime):
         if self.monitor_thread is None:
             self.monitor_thread = threading.Thread(target=self.watch_obs, daemon=True)
             self.monitor_thread.start()
+        if self.hub_sync:
+            self.hub_sync.start()
 
     def watch_obs(self):
         while not self.monitor_stop.wait(2):
@@ -149,7 +166,10 @@ class ConnectRuntime(Runtime):
                                  obsSceneFh6=self.config.values.get('obsSceneFh6', ''),
                                  udpHost='127.0.0.1', udpPort=self.udp_port,
                                  obsPort=self.config.values['obsPort'], telemetryOnly=self.config.values['telemetryOnly'],
-                                 dataPath=str(self.data), auto=self.config.values['auto'], error=self.setup_error)
+                                 dataPath=str(self.data), auto=self.config.values['auto'], error=self.setup_error,
+                                 edition=self.edition)
+        if self.hub_sync:
+            result['connect']['hub'] = self.hub_sync.state()
         return result
 
     def bind_udp(self, port):
@@ -207,6 +227,8 @@ class ConnectRuntime(Runtime):
                 self.show_window()
             return {'ok': True, 'nativeWindow': self.show_window is not None}
         if name.startswith('connect/'):
+            if name == 'connect/hub':
+                return self._configure_hub(body)
             if r.meta or r.obs.owned:
                 raise ValueError('Finaliza la sesión antes de cambiar la configuración')
             if name == 'connect/udp':
@@ -432,7 +454,36 @@ class ConnectRuntime(Runtime):
             self.config.save(telemetryOnly=True)
         return result
 
+    def _configure_hub(self, body):
+        """VertexConnect Center only: center Hub URL + simulator token (allowed while recording)."""
+        if not self.hub_sync:
+            raise ValueError('La conexión con centros está disponible solo en VertexConnect Center')
+        hub_url = body.get('hubUrl')
+        if hub_url is not None:
+            cleaned = str(hub_url).strip().rstrip('/')
+            if cleaned and not cleaned.startswith(('https://', 'http://')):
+                raise ValueError('La URL del centro debe empezar con https://')
+        token = body.get('token')
+        if token is not None and str(token).strip() and len(str(token).strip()) < 20:
+            raise ValueError('El token del simulador no es válido. Cópialo completo desde el panel del centro.')
+        self.config.set_hub(
+            enabled=body.get('enabled'),
+            hub_url=hub_url,
+            token=token if (token is None or str(token).strip()) else None,
+            delete_local_video=body.get('deleteLocalVideoAfterUpload'),
+        )
+        if body.get('clearToken') is True:
+            self.config.set_hub(token='')
+        self.hub_sync.start()
+        heartbeat = self.hub_sync.send_heartbeat() if self.hub_sync.is_configured() else None
+        state = self.hub_sync.state()
+        if state['configured'] and heartbeat is None:
+            raise ValueError(f"No se pudo contactar al centro: {state.get('lastError') or 'sin respuesta'}")
+        return {'ok': True, 'hub': state, 'online': heartbeat is not None}
+
     def close(self):
+        if self.hub_sync:
+            self.hub_sync.stop()
         self.monitor_stop.set()
         if self.monitor_thread:
             self.monitor_thread.join(timeout=1)

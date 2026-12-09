@@ -57,7 +57,9 @@ class ConnectConfig:
                            dataPath=str(resolved_default),
                            simSource='iracing', iracingTelemetryDir='',
                            iracingReplayDir='', reconcileIbt=True,
-                           obsSceneIracing='', obsSceneFh6='')
+                           obsSceneIracing='', obsSceneFh6='',
+                           hubEnabled=False, hubUrl='',
+                           hubTokenSecret='', hubDeleteLocalVideoAfterUpload=False)
         if self.path.exists():
             saved = json.loads(self.path.read_text(encoding='utf-8'))
             if saved.get('version') != 1:
@@ -92,3 +94,21 @@ class ConnectConfig:
 
     def password(self):
         return protect_password(self.values['obsSecret'], decrypt=True)
+
+    def hub_token(self):
+        return protect_password(self.values.get('hubTokenSecret', ''), decrypt=True)
+
+    def set_hub(self, enabled=None, hub_url=None, token=None, delete_local_video=None):
+        """VertexConnect Center: persist the center Hub URL and the DPAPI-protected simulator token."""
+        changes = {}
+        if enabled is not None:
+            changes['hubEnabled'] = bool(enabled)
+        if hub_url is not None:
+            changes['hubUrl'] = str(hub_url).strip().rstrip('/')
+        if token is not None:
+            raw_token = str(token).strip()
+            changes['hubTokenSecret'] = protect_password(raw_token, decrypt=False) if raw_token else ''
+        if delete_local_video is not None:
+            changes['hubDeleteLocalVideoAfterUpload'] = bool(delete_local_video)
+        if changes:
+            self.save(**changes)

@@ -236,7 +236,60 @@ function render(){
   if(obsBusyMsg)error(obsBusyMsg);
   else if(el('connection-error').textContent.startsWith('OBS '))error('');
  }
+ renderHub(c);
 }
+
+// VertexConnect Center: center Hub connection (hidden in the personal edition).
+let hubNote='';
+function hubTimeAgo(iso){
+ const ms=Date.parse(iso||'');
+ if(!Number.isFinite(ms))return '—';
+ const s=Math.max(0,Math.round((Date.now()-ms)/1000));
+ if(s<60)return 'Hace segundos';
+ if(s<3600)return `Hace ${Math.round(s/60)} min`;
+ return new Date(ms).toLocaleTimeString('es-MX',{hour:'2-digit',minute:'2-digit',hour12:true});
+}
+function hubStatus(h){
+ if(!h||!h.tokenSaved||!h.hubUrl)return {tone:'gray',label:'SIN VINCULAR',state:'Sin vincular'};
+ if(!h.enabled)return {tone:'yellow',label:'EN PAUSA',state:'Envío pausado'};
+ const seen=Date.parse(h.lastHeartbeatAt||'');
+ if(Number.isFinite(seen)&&Date.now()-seen<=90000)return {tone:'green',label:'EN LÍNEA',state:'Conectado'};
+ if(h.lastError)return {tone:'red',label:'SIN CONEXIÓN',state:'Sin conexión'};
+ return {tone:'yellow',label:'CONECTANDO',state:'Conectando…'};
+}
+function renderHub(c){
+ const center=c.edition==='center';
+ el('edition-tag').hidden=!center;
+ el('hub-pill').hidden=!center;
+ if(!center){el('hub-modal').hidden=true;return;}
+ const h=c.hub||{};
+ const st=hubStatus(h);
+ const queue=Number(h.queueDepth)||0;
+ el('hub-pill').dataset.tone=st.tone;
+ el('hub-pill-label').textContent=`CENTRO · ${st.label}${queue?` · ${queue}`:''}`;
+ el('hub-modal-pill').dataset.tone=st.tone;
+ el('hub-modal-pill').textContent=st.label;
+ el('hub-stat-state').textContent=st.state;
+ el('hub-stat-queue').textContent=String(queue);
+ el('hub-stat-sync').textContent=hubTimeAgo(h.lastSyncAt);
+ el('hub-stat-pilot').textContent=h.activePilotName||'—';
+ el('hub-token').placeholder=h.tokenSaved?'Token guardado · déjalo vacío para conservarlo':'Pega el token generado en el panel del centro';
+ el('hub-clear-token').hidden=!h.tokenSaved;
+ el('hub-modal-note').textContent=hubNote||(h.lastError&&st.tone!=='green'?`Último error: ${h.lastError}`:'Genera el token del simulador en el panel de administración del centro.');
+ for(const id of ['hub-url','hub-token','hub-enabled','hub-delete-video','hub-save','hub-clear-token'])el(id).disabled=busy;
+}
+function openHubModal(){
+ const h=state?.connect?.hub||{};
+ hubNote='';
+ el('hub-url').value=h.hubUrl||'';
+ el('hub-token').value='';
+ el('hub-enabled').checked=h.tokenSaved?!!h.enabled:true;
+ el('hub-delete-video').checked=!!h.deleteLocalVideoAfterUpload;
+ el('hub-modal').hidden=false;
+ render();
+ el(h.hubUrl?'hub-token':'hub-url').focus();
+}
+function closeHubModal(){el('hub-modal').hidden=true;}
 
 function openObsModal(){
  modalSceneFeedback='';
@@ -318,6 +371,27 @@ el('close-obs-modal').onclick=closeObsModal;
 el('confirm-obs-modal').onclick=closeObsModal;
 el('obs-modal').onclick=event=>{if(event.target===el('obs-modal'))closeObsModal();};
 document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!el('obs-modal').hidden)closeObsModal();});
+el('hub-pill').onclick=openHubModal;
+el('close-hub-modal').onclick=closeHubModal;
+el('hub-modal').onclick=event=>{if(event.target===el('hub-modal'))closeHubModal();};
+document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!el('hub-modal').hidden&&!busy)closeHubModal();});
+el('hub-save').onclick=action(async()=>{
+ hubNote='Guardando y probando conexión…';
+ const token=el('hub-token').value.trim();
+ const res=await request('connect/hub',{
+  hubUrl:el('hub-url').value.trim(),
+  token,
+  enabled:el('hub-enabled').checked,
+  deleteLocalVideoAfterUpload:el('hub-delete-video').checked,
+ });
+ el('hub-token').value='';
+ hubNote=res.online?'Conectado con el centro ✓':'Guardado. El envío está en pausa o falta el token.';
+});
+el('hub-clear-token').onclick=action(async()=>{
+ await request('connect/hub',{clearToken:true,enabled:false});
+ el('hub-enabled').checked=false;
+ hubNote='Token eliminado de esta PC.';
+});
 for(const input of document.querySelectorAll('[data-obs-check]')){
  input.onchange=()=>{
   obsChecks[input.dataset.obsCheck]=input.checked;

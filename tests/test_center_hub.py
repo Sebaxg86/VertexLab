@@ -1,0 +1,362 @@
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from center_hub import CenterHubSync, remux_mp4_faststart
+from connect_config import ConnectConfig
+from connect_service import ConnectRuntime
+from edition import CENTER, PERSONAL, current_edition
+from sims.iracing_yaml import extract_official_race_result
+
+
+class OfficialRaceYamlTests(unittest.TestCase):
+    def test_extracts_official_win_and_pole(self):
+        yaml_data = {
+            'WeekendInfo': {
+                'Official': 1,
+                'SeriesName': 'Global Mazda MX-5 Fanatec Cup',
+                'SubSessionID': 998877,
+            },
+            'DriverInfo': {
+                'DriverCarIdx': 4,
+            },
+            'QualifyResultsInfo': {
+                'Results': [
+                    {'Position': 0, 'CarIdx': 4},
+                    {'Position': 1, 'CarIdx': 7},
+                ],
+            },
+            'SessionInfo': {
+                'Sessions': [
+                    {'SessionNum': 0, 'SessionType': 'Practice'},
+                    {
+                        'SessionNum': 1,
+                        'SessionType': 'Lone Qualify',
+                        'ResultsPositions': [
+                            {'Position': 1, 'CarIdx': 4},
+                            {'Position': 2, 'CarIdx': 7},
+                        ],
+                    },
+                    {
+                        'SessionNum': 2,
+                        'SessionType': 'Race',
+                        'ResultsPositions': [
+                            {'Position': 1, 'CarIdx': 4},
+                            {'Position': 2, 'CarIdx': 7},
+                        ],
+                    },
+                ],
+            },
+        }
+        result = extract_official_race_result(yaml_data, session_num=2)
+        self.assertEqual(
+            result,
+            {
+                'official': True,
+                'series_name': 'Global Mazda MX-5 Fanatec Cup',
+                'finish_position': 1,
+                'start_position': 1,
+                'pole': True,
+                'session_num': 2,
+            },
+        )
+        # Practice stint inside same weekend must NOT claim the Race result
+        self.assertIsNone(extract_official_race_result(yaml_data, session_num=0))
+
+    def test_unofficial_session_returns_none(self):
+        yaml_data = {
+            'WeekendInfo': {'Official': 0, 'SeriesName': 'Hosted Session'},
+            'DriverInfo': {'DriverCarIdx': 2},
+            'SessionInfo': {
+                'Sessions': [
+                    {'SessionNum': 0, 'SessionType': 'Race', 'ResultsPositions': [{'Position': 1, 'CarIdx': 2}]},
+                ],
+            },
+        }
+        self.assertIsNone(extract_official_race_result(yaml_data))
+
+
+class RemuxFaststartTests(unittest.TestCase):
+    def test_missing_ffmpeg_returns_original_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / 'lap.mp4'
+            video.write_bytes(b'ftypmp42')
+            with patch('center_hub.shutil.which', return_value=None):
+                out = remux_mp4_faststart(video)
+            self.assertEqual(out, video)
+            self.assertEqual(video.read_bytes(), b'ftypmp42')
+
+    def test_runs_ffmpeg_faststart_copy_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / 'lap.mp4'
+            video.write_bytes(b'old-bytes')
+
+            def fake_run(cmd, **_kwargs):
+                Path(cmd[-1]).write_bytes(b'faststart-moov-bytes')
+
+                class Done:
+                    returncode = 0
+
+                return Done()
+
+            with patch('center_hub.subprocess.run', side_effect=fake_run) as mock_run:
+                out = remux_mp4_faststart(video, ffmpeg_bin='ffmpeg')
+
+            self.assertEqual(out, video)
+            self.assertEqual(video.read_bytes(), b'faststart-moov-bytes')
+            called_cmd = mock_run.call_args[0][0]
+            self.assertIn('+faststart', called_cmd)
+            self.assertIn('copy', called_cmd)
+
+
+class EditionTests(unittest.TestCase):
+    def test_edition_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('VERTEX_EDITION', None)
+                self.assertEqual(current_edition(root=root), PERSONAL)
+
+                (root / 'edition.json').write_text(json.dumps({'edition': CENTER}), encoding='utf-8')
+                self.assertEqual(current_edition(root=root), CENTER)
+
+            with patch.dict(os.environ, {'VERTEX_EDITION': PERSONAL}):
+                self.assertEqual(current_edition(root=root), PERSONAL)
+
+
+class CenterHubSyncTests(unittest.TestCase):
+    def _write_sample_session(self, data_dir: Path, sid: str, with_video=True):
+        rows = []
+        # 2 complete laps (lap 0 and lap 1) around a circle so telemetry.analyze finds valid laps
+        import math
+
+        for lap_num, lap_dur in ((0, 62.0), (1, 60.5)):
+            steps = 160
+            for idx in range(steps):
+                frac = idx / (steps - 1)
+                angle = frac * 2 * math.pi
+                t = lap_num * 62.0 + frac * lap_dur
+                rows.append({
+                    'sim': 'iracing',
+                    'timestamp': 1_765_000_000.0 + t,
+                    't': t,
+                    'lap': lap_num,
+                    'lapTime': frac * lap_dur,
+                    'lapDistPct': min(0.99, frac),
+                    'trackSurface': 3,
+                    'onPitRoad': False,
+                    'x': 120.0 * math.cos(angle),
+                    'z': 120.0 * math.sin(angle),
+                    'speed': 42.0,
+                    'throttle': 0.9,
+                    'brake': 0.0,
+                    'gear': 4,
+                    'rpm': 6500,
+                    'steer': 0.1,
+                })
+
+        jsonl_path = data_dir / f'{sid}.jsonl'
+        jsonl_path.write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+
+        meta = {
+            'id': sid,
+            'name': 'Laguna Seca Test',
+            'sim': 'iracing',
+            'version': 2,
+            'created': 1_765_000_000.0,
+            'ended': 1_765_000_125.0,
+            'duration': 125.0,
+            'trackName': 'Laguna Seca',
+            'trackConfig': 'Full Course',
+            'carName': 'Mazda MX-5 Cup',
+            'sessionType': 'Race',
+            'officialRace': {
+                'official': True,
+                'series_name': 'Global Mazda MX-5 Cup',
+                'finish_position': 1,
+                'start_position': 2,
+                'pole': False,
+                'session_num': 2,
+            },
+        }
+        if with_video:
+            mp4 = data_dir / f'{sid}.mp4'
+            mp4.write_bytes(b'fake-mp4-data')
+            meta['videoPath'] = str(mp4)
+
+        (data_dir / f'{sid}.json').write_text(json.dumps(meta), encoding='utf-8')
+        return meta
+
+    def test_config_roundtrip_and_end_to_end_sync(self):
+        received = {
+            'headers': [],
+            'heartbeat': [],
+            'ingest': [],
+            'uploads': {},
+            'accept_ingest': True,
+            'fail_ingest_once': False,
+        }
+        test_token = 'lcpc_rig_' + 'a' * 48
+        session_uuid = '00000000-0000-4000-8000-000000009001'
+
+        class MockHubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
+                received['headers'].append(self.headers.get('Authorization'))
+                if self.headers.get('Authorization') != f'Bearer {test_token}':
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                if self.path == '/api/rigs/heartbeat':
+                    received['heartbeat'].append(body)
+                    payload = json.dumps({'ok': True, 'simulator_id': 1, 'active_pilot_name': 'Alex Rivera'}).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if self.path == '/api/rigs/ingest':
+                    if received['fail_ingest_once']:
+                        received['fail_ingest_once'] = False
+                        self.send_response(503)
+                        self.end_headers()
+                        return
+                    received['ingest'].append(body)
+                    if not received['accept_ingest']:
+                        payload = json.dumps({'accepted': False, 'reason': 'no_active_member_session'}).encode()
+                    else:
+                        payload = json.dumps({'accepted': True, 'session_id': session_uuid}).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_PUT(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                data = self.rfile.read(length) if length else b''
+                received['uploads'][self.path] = {
+                    'size': len(data),
+                    'content_type': self.headers.get('Content-Type'),
+                }
+                payload = json.dumps({'ok': True}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(('127.0.0.1', 0), MockHubHandler)
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                data_dir = base / 'sessions'
+                data_dir.mkdir()
+                cfg = ConnectConfig(base / 'connect.json', default_data=data_dir)
+                cfg.set_hub(
+                    enabled=True,
+                    hub_url=f'http://127.0.0.1:{server.server_port}',
+                    token=test_token,
+                    delete_local_video=False,
+                )
+                self.assertEqual(cfg.hub_token(), test_token)
+
+                sync = CenterHubSync(cfg, data_dir, lambda: {'connect': {'simConnected': True}, 'recording': False})
+
+                hb = sync.send_heartbeat()
+                self.assertEqual(hb['active_pilot_name'], 'Alex Rivera')
+                self.assertEqual(sync.state()['activePilotName'], 'Alex Rivera')
+
+                # 1. Transient 503 keeps session in queue; next cycle succeeds and uploads all 3 media types
+                meta = self._write_sample_session(data_dir, 'stint_member_01', with_video=True)
+                self.assertTrue(sync.enqueue_session(meta))
+                received['fail_ingest_once'] = True
+                self.assertFalse(sync.process_pending_once())
+                self.assertEqual(sync.state()['queueDepth'], 1)
+
+                # Clear backoff for immediate retry
+                sync._queue[0]['next_retry_at'] = 0.0
+                with patch('center_hub.shutil.which', return_value=None):
+                    self.assertTrue(sync.process_pending_once())
+
+                self.assertEqual(sync.state()['queueDepth'], 0)
+                self.assertEqual(len(received['ingest']), 1)
+                self.assertEqual(received['ingest'][0]['official_race']['finish_position'], 1)
+                self.assertGreaterEqual(len(received['ingest'][0]['laps']), 1)
+                self.assertIn(f'/api/rigs/ingest/{session_uuid}/media/telemetry', received['uploads'])
+                self.assertIn(f'/api/rigs/ingest/{session_uuid}/media/archive', received['uploads'])
+                self.assertIn(f'/api/rigs/ingest/{session_uuid}/media/video', received['uploads'])
+                self.assertTrue((data_dir / 'stint_member_01.mp4').exists())
+
+                # 2. Walk-in session rejected cleanly (no retry loop, video untouched)
+                received['accept_ingest'] = False
+                meta_walkin = self._write_sample_session(data_dir, 'stint_walkin_02', with_video=False)
+                sync.enqueue_session(meta_walkin)
+                self.assertTrue(sync.process_pending_once())
+                self.assertEqual(sync.state()['queueDepth'], 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_personal_edition_keeps_center_hub_hidden_and_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            data_dir = base / 'sessions'
+            data_dir.mkdir()
+            cfg = ConnectConfig(base / 'connect.json', default_data=data_dir)
+            with patch.dict(os.environ, {'VERTEX_EDITION': PERSONAL}):
+                runtime = ConnectRuntime(cfg)
+                try:
+                    st = runtime.status()['connect']
+                    self.assertEqual(st['edition'], PERSONAL)
+                    self.assertNotIn('hub', st)
+                    with self.assertRaises(ValueError):
+                        runtime.execute('connect/hub', {'hubUrl': 'https://hub.example.com', 'token': 'x' * 30})
+                finally:
+                    runtime.close()
+
+    def test_center_edition_exposes_hub_command_and_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            data_dir = base / 'sessions'
+            data_dir.mkdir()
+            cfg = ConnectConfig(base / 'connect.json', default_data=data_dir)
+            with patch.dict(os.environ, {'VERTEX_EDITION': CENTER}):
+                runtime = ConnectRuntime(cfg)
+                try:
+                    res = runtime.execute('connect/hub', {
+                        'enabled': False,
+                        'hubUrl': 'https://hub.lcpceracing.com/',
+                        'token': 'lcpc_rig_' + 'b' * 48,
+                        'deleteLocalVideoAfterUpload': True,
+                    })
+                    self.assertTrue(res['ok'])
+                    st = runtime.status()['connect']
+                    self.assertEqual(st['edition'], CENTER)
+                    self.assertIn('hub', st)
+                    self.assertEqual(st['hub']['hubUrl'], 'https://hub.lcpceracing.com')
+                    self.assertTrue(st['hub']['tokenSaved'])
+                    self.assertTrue(st['hub']['deleteLocalVideoAfterUpload'])
+                    self.assertEqual(cfg.hub_token(), 'lcpc_rig_' + 'b' * 48)
+                finally:
+                    runtime.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

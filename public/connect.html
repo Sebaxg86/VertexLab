@@ -1,8 +1,8 @@
 <!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VertexConnect</title><link rel="icon" type="image/png" sizes="64x64" href="favicon.png?v=vertex-brand-1"><link rel="shortcut icon" href="favicon.ico?v=vertex-brand-1"><link rel="stylesheet" href="connect.css"><link rel="stylesheet" href="help.css"></head>
 <body><main class="shell">
-<div class="window-controls"><button id="window-minimize" title="Minimizar" aria-label="Minimizar VertexConnect"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 16h14"/></svg></button><button id="window-close" title="Cerrar ventana · VertexConnect sigue activo" aria-label="Cerrar ventana de VertexConnect"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
-<div class="brand-row pywebview-drag-region"><span class="brand">VERTEX<span>CONNECT</span></span></div>
+<div class="window-controls"><button type="button" id="hub-pill" class="hub-pill" data-tone="gray" title="Conexión con el centro" aria-label="Configurar conexión con el centro" hidden><span class="hub-dot" aria-hidden="true"></span><span id="hub-pill-label">CENTRO</span></button><button id="window-minimize" title="Minimizar" aria-label="Minimizar VertexConnect"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 16h14"/></svg></button><button id="window-close" title="Cerrar ventana · VertexConnect sigue activo" aria-label="Cerrar ventana de VertexConnect"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+<div class="brand-row pywebview-drag-region"><span class="brand">VERTEX<span>CONNECT</span></span><span class="edition-tag" id="edition-tag" hidden>CENTER</span></div>
 <div class="intro pywebview-drag-region"><div><p class="eyebrow" id="intro-eyebrow">PRIMERA CONEXIÓN</p><h1 id="intro-title">Prepara tu próxima sesión.</h1></div><span id="intro-status" class="connection-pill">EN TU PC</span></div>
 <nav class="progress" aria-label="Configuración inicial"><button type="button" data-step="1"><span>01</span> <b>SIMULADOR</b></button><i></i><button type="button" data-step="2"><span>02</span> <b>OBS</b></button><i></i><button type="button" data-step="3"><span>03</span> <b>LISTO</b></button></nav>
 <div id="connection-error" class="notice" role="alert" hidden></div>
@@ -102,6 +102,35 @@
 <div class="modal-foot-actions">
 <button type="button" class="copy modal-helper-btn" id="modal-create-scene" hidden>Crear escena en OBS</button>
 <button type="button" class="primary modal-confirm-btn" id="confirm-obs-modal">Confirmar <span>✓</span></button>
+</div>
+</footer>
+</div>
+</div>
+
+<div class="modal-backdrop" id="hub-modal" role="dialog" aria-modal="true" aria-labelledby="hub-modal-title" hidden>
+<div class="modal-card hub-card">
+<header class="modal-head">
+<div><p class="eyebrow">VERTEXCONNECT CENTER · CONEXIÓN CON EL CENTRO</p><h2 id="hub-modal-title">Hub del centro</h2></div>
+<div class="modal-head-right"><span class="modal-progress-pill" id="hub-modal-pill" data-tone="gray">SIN VINCULAR</span><button type="button" class="modal-close" id="close-hub-modal" aria-label="Cerrar conexión con el centro"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+</header>
+<div class="modal-list hub-body">
+<div class="hub-stats">
+<div><span>ESTADO</span><strong id="hub-stat-state">Sin vincular</strong></div>
+<div><span>PENDIENTES</span><strong id="hub-stat-queue">0</strong></div>
+<div><span>ÚLTIMO ENVÍO</span><strong id="hub-stat-sync">—</strong></div>
+<div><span>PILOTO EN TURNO</span><strong id="hub-stat-pilot">—</strong></div>
+</div>
+<label class="hub-field"><span>URL DEL HUB</span><input id="hub-url" type="url" spellcheck="false" autocomplete="off" placeholder="https://hub.tucentro.com"></label>
+<label class="hub-field"><span>TOKEN DEL SIMULADOR</span><input id="hub-token" type="password" spellcheck="false" autocomplete="off" placeholder="Pega el token generado en el panel del centro"></label>
+<label class="choice compact hub-choice"><input id="hub-enabled" type="checkbox"><span>Enviar sesiones automáticamente al centro</span></label>
+<label class="choice compact hub-choice"><input id="hub-delete-video" type="checkbox"><span>Borrar el video local después de subirlo</span></label>
+<p class="hint hub-hint" id="hub-hint">El token se guarda cifrado en esta PC. Las sesiones se envían en segundo plano al terminar cada stint, sin afectar al simulador.</p>
+</div>
+<footer class="modal-foot">
+<span class="modal-foot-note" id="hub-modal-note">Genera el token del simulador en el panel de administración del centro.</span>
+<div class="modal-foot-actions">
+<button type="button" class="copy modal-helper-btn" id="hub-clear-token" hidden>Quitar token</button>
+<button type="button" class="primary modal-confirm-btn" id="hub-save">Guardar y probar <span>↗</span></button>
 </div>
 </footer>
 </div>

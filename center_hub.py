@@ -1,0 +1,493 @@
+﻿"""VertexConnect Center: background agent that pushes finished sessions to a simulation-center Hub."""
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import portable
+from session_preview import second_lap_preview
+import telemetry
+
+
+def _atomic_write_json(path: Path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def _create_no_window_kwargs():
+    if os.name == 'nt' and hasattr(subprocess, 'CREATE_NO_WINDOW'):
+        return {'creationflags': subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
+def remux_mp4_faststart(src_path, ffmpeg_bin=None, timeout=180):
+    """Move MP4 moov atom to the front (-movflags +faststart) via ffmpeg copy; falls back to src_path."""
+    src = Path(src_path)
+    if not src.is_file() or src.suffix.lower() != '.mp4':
+        return src
+    exe = ffmpeg_bin if ffmpeg_bin is not None else shutil.which('ffmpeg')
+    if not exe:
+        return src
+
+    tmp_out = src.with_name(f'{src.stem}.faststart.tmp{src.suffix}')
+    try:
+        proc = subprocess.run(
+            [
+                str(exe),
+                '-y',
+                '-v',
+                'error',
+                '-i',
+                str(src),
+                '-c',
+                'copy',
+                '-movflags',
+                '+faststart',
+                str(tmp_out),
+            ],
+            capture_output=True,
+            timeout=timeout,
+            **_create_no_window_kwargs(),
+        )
+        if proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+            os.replace(tmp_out, src)
+            return src
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
+    return src
+
+
+def _iso_utc(epoch_seconds):
+    if isinstance(epoch_seconds, (int, float)) and not isinstance(epoch_seconds, bool) and math.isfinite(epoch_seconds):
+        return datetime.fromtimestamp(float(epoch_seconds), tz=timezone.utc).isoformat()
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _extract_laps(rows):
+    if not rows:
+        return []
+    analyzed = telemetry.analyze(rows)
+    laps = []
+    for item in analyzed:
+        official_sec = item.get('officialTime')
+        if isinstance(official_sec, (int, float)) and not isinstance(official_sec, bool) and math.isfinite(official_sec) and official_sec > 0:
+            ms = int(round(official_sec * 1000))
+        else:
+            lrows = item.get('rows') or []
+            t_vals = [
+                r['t']
+                for r in lrows
+                if isinstance(r.get('t'), (int, float)) and not isinstance(r.get('t'), bool) and math.isfinite(r['t'])
+            ]
+            dur_sec = (max(t_vals) - min(t_vals)) if len(t_vals) >= 2 else 0.0
+            ms = int(round(dur_sec * 1000)) if dur_sec > 0 else 0
+        if ms <= 0:
+            continue
+        num = item.get('number')
+        if not isinstance(num, int) or isinstance(num, bool) or num < 0:
+            continue
+        laps.append({
+            'number': num,
+            'milliseconds': min(ms, 3_600_000),
+            'outlap': bool(item.get('outlap')),
+            'partial': bool(item.get('partial')),
+        })
+    return laps
+
+
+def _clean_vertex_meta(meta):
+    keep = (
+        'id', 'name', 'sim', 'carName', 'carId', 'carClass', 'carClassName',
+        'trackName', 'trackShortName', 'trackConfig', 'trackId', 'trackLengthM',
+        'sessionType', 'telemetrySource', 'iracingSessionId', 'iracingSubSessionId',
+        'iracingSessionNum', 'incidents', 'officialRace', 'duration', 'created', 'ended',
+    )
+    return {k: meta[k] for k in keep if k in meta and meta[k] is not None}
+
+
+class _PermanentHttpError(Exception):
+    pass
+
+
+class _TransientSyncError(Exception):
+    pass
+
+
+class CenterHubSync:
+    """Persistent queue + background uploader connecting VertexConnect Center to a center Hub."""
+
+    def __init__(
+        self,
+        config,
+        data_dir,
+        status_provider,
+        agent_version='0.3.0',
+        heartbeat_interval=30.0,
+        http_opener=None,
+    ):
+        self.config = config
+        self.data_dir = Path(data_dir)
+        self.queue_path = self.data_dir / 'center_hub_queue.json'
+        self.status_provider = status_provider
+        self.agent_version = agent_version
+        self.heartbeat_interval = max(2.0, float(heartbeat_interval))
+        self.http_opener = http_opener or urllib.request.urlopen
+
+        self._lock = threading.RLock()
+        self._wakeup = threading.Event()
+        self._stop = threading.Event()
+        self._hb_thread = None
+        self._worker_thread = None
+
+        self._last_heartbeat_at = None
+        self._last_sync_at = None
+        self._last_error = None
+        self._active_pilot_name = None
+        self._queue = self._load_queue()
+
+    def _load_queue(self):
+        if not self.queue_path.is_file():
+            return []
+        try:
+            raw = json.loads(self.queue_path.read_text(encoding='utf-8'))
+            if isinstance(raw, list):
+                return [item for item in raw if isinstance(item, dict) and item.get('external_session_id')]
+        except Exception:
+            pass
+        return []
+
+    def _save_queue_locked(self):
+        try:
+            _atomic_write_json(self.queue_path, self._queue)
+        except OSError:
+            pass
+
+    def is_configured(self):
+        enabled = bool(self.config.values.get('hubEnabled'))
+        hub_url = str(self.config.values.get('hubUrl') or '').strip().rstrip('/')
+        token = str(self.config.hub_token() or '').strip()
+        return bool(enabled and hub_url and len(token) >= 20)
+
+    def _credentials(self):
+        hub_url = str(self.config.values.get('hubUrl') or '').strip().rstrip('/')
+        token = str(self.config.hub_token() or '').strip()
+        return hub_url, token
+
+    def start(self):
+        with self._lock:
+            self._stop.clear()
+            if self._hb_thread is None or not self._hb_thread.is_alive():
+                self._hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+                self._hb_thread.start()
+            if self._worker_thread is None or not self._worker_thread.is_alive():
+                self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
+                self._worker_thread.start()
+
+    def stop(self):
+        self._stop.set()
+        self._wakeup.set()
+        if self._hb_thread and self._hb_thread.is_alive():
+            self._hb_thread.join(timeout=1.5)
+        if self._worker_thread and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=1.5)
+
+    def state(self):
+        with self._lock:
+            hub_url = str(self.config.values.get('hubUrl') or '').strip().rstrip('/')
+            return {
+                'enabled': bool(self.config.values.get('hubEnabled')),
+                'configured': self.is_configured(),
+                'tokenSaved': bool(self.config.values.get('hubTokenSecret')),
+                'hubUrl': hub_url,
+                'deleteLocalVideoAfterUpload': bool(self.config.values.get('hubDeleteLocalVideoAfterUpload')),
+                'queueDepth': len(self._queue),
+                'lastHeartbeatAt': self._last_heartbeat_at,
+                'lastSyncAt': self._last_sync_at,
+                'lastError': self._last_error,
+                'activePilotName': self._active_pilot_name,
+            }
+
+    def enqueue_session(self, meta):
+        if not self.is_configured() or not isinstance(meta, dict):
+            return False
+        sid = str(meta.get('id') or '').strip()
+        if len(sid) < 4:
+            return False
+        with self._lock:
+            if any(item.get('external_session_id') == sid for item in self._queue):
+                return False
+            self._queue.append({
+                'external_session_id': sid,
+                'attempts': 0,
+                'next_retry_at': 0.0,
+                'queued_at': time.time(),
+            })
+            self._save_queue_locked()
+        self._wakeup.set()
+        return True
+
+    def _request_json(self, method, url, token, payload=None, timeout=20.0):
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8') if payload is not None else None
+        headers = {
+            'Authorization': f'Bearer {token}',
+            'Accept': 'application/json',
+        }
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with self.http_opener(req, timeout=timeout) as resp:
+                status = getattr(resp, 'status', 200)
+                raw = resp.read()
+                data = json.loads(raw.decode('utf-8')) if raw else {}
+                if 200 <= status < 300:
+                    return data
+                raise _TransientSyncError(f'HTTP {status}')
+        except urllib.error.HTTPError as err:
+            raw_err = b''
+            try:
+                raw_err = err.read()
+            except Exception:
+                pass
+            detail = raw_err.decode('utf-8', errors='replace')[:180]
+            if err.code in (400, 401, 403, 404, 413):
+                raise _PermanentHttpError(f'HTTP {err.code}: {detail}') from err
+            raise _TransientSyncError(f'HTTP {err.code}: {detail}') from err
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            raise _TransientSyncError(str(err)) from err
+
+    def _upload_file_stream(self, url, token, file_path: Path, content_type: str, timeout=300.0):
+        size = file_path.stat().st_size
+        headers = {
+            'Authorization': f'Bearer {token}',
+            'Content-Type': content_type,
+            'Content-Length': str(size),
+        }
+        with file_path.open('rb') as stream:
+            req = urllib.request.Request(url, data=stream, headers=headers, method='PUT')
+            try:
+                with self.http_opener(req, timeout=timeout) as resp:
+                    status = getattr(resp, 'status', 200)
+                    raw = resp.read()
+                    if 200 <= status < 300:
+                        return json.loads(raw.decode('utf-8')) if raw else {'ok': True}
+                    raise _TransientSyncError(f'HTTP {status}')
+            except urllib.error.HTTPError as err:
+                raw_err = b''
+                try:
+                    raw_err = err.read()
+                except Exception:
+                    pass
+                detail = raw_err.decode('utf-8', errors='replace')[:180]
+                if err.code in (400, 401, 403, 404, 413):
+                    raise _PermanentHttpError(f'HTTP {err.code}: {detail}') from err
+                raise _TransientSyncError(f'HTTP {err.code}: {detail}') from err
+            except (urllib.error.URLError, TimeoutError, OSError) as err:
+                raise _TransientSyncError(str(err)) from err
+
+    def send_heartbeat(self):
+        if not self.is_configured():
+            return None
+        hub_url, token = self._credentials()
+        runtime_status = {}
+        try:
+            runtime_status = self.status_provider() or {}
+        except Exception:
+            runtime_status = {}
+        connect_info = runtime_status.get('connect') if isinstance(runtime_status.get('connect'), dict) else {}
+        with self._lock:
+            queue_depth = len(self._queue)
+            last_error = self._last_error
+
+        payload = {
+            'agent_version': self.agent_version,
+            'host_name': socket.gethostname()[:120] or 'sim-pc',
+            'sim_connected': bool(connect_info.get('simConnected')),
+            'recording': bool(runtime_status.get('recording')),
+            'queue_depth': queue_depth,
+            'last_error': last_error[:240] if last_error else None,
+        }
+        try:
+            res = self._request_json('POST', f'{hub_url}/api/rigs/heartbeat', token, payload=payload, timeout=10.0)
+            with self._lock:
+                self._last_heartbeat_at = datetime.now(timezone.utc).isoformat()
+                self._active_pilot_name = res.get('active_pilot_name') if isinstance(res, dict) else None
+                if self._last_error and 'HTTP' in self._last_error:
+                    self._last_error = None
+            return res
+        except Exception as err:
+            with self._lock:
+                self._last_error = str(err)[:240]
+            return None
+
+    def sync_one(self, item):
+        if not self.is_configured():
+            raise _TransientSyncError('La conexión con el centro no está configurada')
+        hub_url, token = self._credentials()
+        sid = item['external_session_id']
+        meta_path = self.data_dir / f'{sid}.json'
+        jsonl_path = self.data_dir / f'{sid}.jsonl'
+        if not meta_path.is_file() or not jsonl_path.is_file():
+            raise _PermanentHttpError(f'Faltan archivos locales de la sesión {sid}')
+
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        rows = [
+            json.loads(line)
+            for line in jsonl_path.read_text(encoding='utf-8').splitlines()
+            if line.strip()
+        ]
+        laps = _extract_laps(rows)
+
+        preview_path = None
+        try:
+            preview = second_lap_preview(jsonl_path, manual=False)
+            if isinstance(preview, dict) and isinstance(preview.get('path'), str):
+                preview_path = preview['path'][:16000]
+        except Exception:
+            preview_path = None
+
+        created = meta.get('created')
+        ended = meta.get('ended')
+        dur = meta.get('duration')
+        if not isinstance(dur, (int, float)) or isinstance(dur, bool) or dur < 0:
+            dur = (float(ended) - float(created)) if (isinstance(ended, (int, float)) and isinstance(created, (int, float))) else 0.0
+        duration_seconds = max(0, int(round(dur)))
+
+        official_race = meta.get('officialRace') if isinstance(meta.get('officialRace'), dict) else None
+        payload = {
+            'external_session_id': sid[:120],
+            'driven_at': _iso_utc(created),
+            'sim': str(meta.get('sim') or 'iracing')[:40],
+            'circuit': str(meta.get('trackName') or meta.get('track') or 'Circuito')[:100],
+            'layout': str(meta.get('trackConfig') or meta.get('layout') or 'Estándar')[:100],
+            'car': str(meta.get('carName') or meta.get('car') or 'Auto')[:100],
+            'session_type': str(meta.get('sessionType'))[:80] if meta.get('sessionType') else None,
+            'duration_seconds': duration_seconds,
+            'track_preview_path': preview_path,
+            'vertex_meta': _clean_vertex_meta(meta),
+            'laps': laps,
+            'official_race': official_race,
+        }
+
+        ingest_res = self._request_json('POST', f'{hub_url}/api/rigs/ingest', token, payload=payload, timeout=30.0)
+        if not isinstance(ingest_res, dict) or not ingest_res.get('accepted'):
+            return {'status': 'skipped', 'reason': (ingest_res or {}).get('reason', 'no_active_member_session')}
+
+        session_id = ingest_res.get('session_id')
+        if not session_id:
+            raise _TransientSyncError('El Hub del centro no devolvió session_id')
+
+        # 1. Telemetry JSONL
+        self._upload_file_stream(
+            f'{hub_url}/api/rigs/ingest/{session_id}/media/telemetry',
+            token,
+            jsonl_path,
+            'application/x-ndjson',
+            timeout=120.0,
+        )
+
+        # 2. Compact portable .vrtx archive (telemetry-only so MP4 isn't duplicated)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vrtx_path = Path(tmp_dir) / f'{sid}.vrtx'
+            export_meta = dict(meta)
+            export_meta.pop('videoPath', None)
+            portable.export_session(export_meta, jsonl_path, vrtx_path)
+            self._upload_file_stream(
+                f'{hub_url}/api/rigs/ingest/{session_id}/media/archive',
+                token,
+                vrtx_path,
+                'application/vnd.vertexlab.session+zip',
+                timeout=120.0,
+            )
+
+        # 3. MP4 video (remux moov atom to front first, then stream directly)
+        video_candidate = meta.get('videoPath')
+        video_path = Path(video_candidate) if video_candidate else (self.data_dir / f'{sid}.mp4')
+        if video_path.is_file() and video_path.suffix.lower() == '.mp4':
+            faststart_path = remux_mp4_faststart(video_path)
+            self._upload_file_stream(
+                f'{hub_url}/api/rigs/ingest/{session_id}/media/video',
+                token,
+                faststart_path,
+                'video/mp4',
+                timeout=600.0,
+            )
+            if bool(self.config.values.get('hubDeleteLocalVideoAfterUpload')):
+                try:
+                    faststart_path.unlink(missing_ok=True)
+                    if meta_path.is_file() and 'videoPath' in meta:
+                        meta.pop('videoPath', None)
+                        _atomic_write_json(meta_path, meta)
+                except OSError:
+                    pass
+
+        with self._lock:
+            self._last_sync_at = datetime.now(timezone.utc).isoformat()
+            self._last_error = None
+        return {'status': 'synced', 'session_id': session_id}
+
+    def process_pending_once(self):
+        with self._lock:
+            if not self._queue or not self.is_configured():
+                return False
+            now = time.time()
+            idx = next((i for i, item in enumerate(self._queue) if float(item.get('next_retry_at') or 0) <= now), None)
+            if idx is None:
+                return False
+            item = dict(self._queue[idx])
+
+        sid = item['external_session_id']
+        try:
+            self.sync_one(item)
+            with self._lock:
+                self._queue = [row for row in self._queue if row.get('external_session_id') != sid]
+                self._save_queue_locked()
+            return True
+        except _PermanentHttpError as err:
+            with self._lock:
+                self._last_error = str(err)[:240]
+                self._queue = [row for row in self._queue if row.get('external_session_id') != sid]
+                self._save_queue_locked()
+            return False
+        except Exception as err:
+            attempts = int(item.get('attempts') or 0) + 1
+            delay = min(300.0, 5.0 * (2 ** min(attempts - 1, 6)))
+            with self._lock:
+                self._last_error = str(err)[:240]
+                for row in self._queue:
+                    if row.get('external_session_id') == sid:
+                        row['attempts'] = attempts
+                        row['next_retry_at'] = time.time() + delay
+                self._save_queue_locked()
+            return False
+
+    def _heartbeat_loop(self):
+        while not self._stop.is_set():
+            if self.is_configured():
+                self.send_heartbeat()
+            self._stop.wait(self.heartbeat_interval)
+
+    def _worker_loop(self):
+        while not self._stop.is_set():
+            did_work = self.process_pending_once()
+            if did_work and not self._stop.is_set():
+                continue
+            self._wakeup.wait(2.0)
+            self._wakeup.clear()
