@@ -195,6 +195,7 @@ class CenterHubSyncTests(unittest.TestCase):
     def test_config_roundtrip_and_end_to_end_sync(self):
         received = {
             'headers': [],
+            'user_agents': [],
             'heartbeat': [],
             'ingest': [],
             'uploads': {},
@@ -209,6 +210,7 @@ class CenterHubSyncTests(unittest.TestCase):
                 length = int(self.headers.get('Content-Length') or 0)
                 body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
                 received['headers'].append(self.headers.get('Authorization'))
+                received['user_agents'].append(self.headers.get('User-Agent'))
                 if self.headers.get('Authorization') != f'Bearer {test_token}':
                     self.send_response(401)
                     self.end_headers()
@@ -245,6 +247,7 @@ class CenterHubSyncTests(unittest.TestCase):
             def do_PUT(self):
                 length = int(self.headers.get('Content-Length') or 0)
                 data = self.rfile.read(length) if length else b''
+                received['user_agents'].append(self.headers.get('User-Agent'))
                 received['uploads'][self.path] = {
                     'size': len(data),
                     'content_type': self.headers.get('Content-Type'),
@@ -310,6 +313,12 @@ class CenterHubSyncTests(unittest.TestCase):
                 sync.enqueue_session(meta_walkin)
                 self.assertTrue(sync.process_pending_once())
                 self.assertEqual(sync.state()['queueDepth'], 0)
+
+                self.assertGreaterEqual(len(received['user_agents']), 5)
+                for ua in received['user_agents']:
+                    self.assertIsNotNone(ua)
+                    self.assertTrue(ua.startswith('VertexConnect-Center/'), f'Unexpected User-Agent: {ua}')
+                    self.assertFalse(ua.startswith('Python-urllib'))
         finally:
             server.shutdown()
             server.server_close()

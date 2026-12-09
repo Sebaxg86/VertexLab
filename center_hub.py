@@ -138,7 +138,7 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.1',
+        agent_version='0.3.2',
         heartbeat_interval=30.0,
         http_opener=None,
     ):
@@ -243,11 +243,15 @@ class CenterHubSync:
         self._wakeup.set()
         return True
 
+    def _user_agent(self):
+        return f'VertexConnect-Center/{self.agent_version}'
+
     def _request_json(self, method, url, token, payload=None, timeout=20.0):
         body = json.dumps(payload, ensure_ascii=False).encode('utf-8') if payload is not None else None
         headers = {
             'Authorization': f'Bearer {token}',
             'Accept': 'application/json',
+            'User-Agent': self._user_agent(),
         }
         if body is not None:
             headers['Content-Type'] = 'application/json'
@@ -277,8 +281,10 @@ class CenterHubSync:
         size = file_path.stat().st_size
         headers = {
             'Authorization': f'Bearer {token}',
+            'Accept': 'application/json',
             'Content-Type': content_type,
             'Content-Length': str(size),
+            'User-Agent': self._user_agent(),
         }
         with file_path.open('rb') as stream:
             req = urllib.request.Request(url, data=stream, headers=headers, method='PUT')
