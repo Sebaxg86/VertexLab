@@ -109,6 +109,38 @@ def _unique_input_name(base, existing_names):
     return f'{base} {index}'
 
 
+def _ws_url(host, port):
+    bracketed = f'[{host}]' if ':' in host and not host.startswith('[') else host
+    return f'ws://{bracketed}:{port}'
+
+
+def _local_obs_hosts(preferred=None):
+    candidates = []
+    if preferred:
+        candidates.append(str(preferred).strip())
+    candidates.extend(('127.0.0.1', '::1'))
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(('8.8.8.8', 80))
+            ip = probe.getsockname()[0]
+            if ip and not ip.startswith('169.254.'):
+                candidates.append(ip)
+    except OSError:
+        pass
+    try:
+        for entry in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = entry[4][0]
+            if ip and not ip.startswith('169.254.'):
+                candidates.append(ip)
+    except OSError:
+        pass
+    unique = []
+    for host in candidates:
+        if host and host not in unique:
+            unique.append(host)
+    return unique[:4]
+
+
 class OBS:
     STATE_TIMEOUT = 5.0
     STATE_POLL = .05
@@ -120,6 +152,8 @@ class OBS:
         self.enabled = False
         self.error = None
         self.port = 4455
+        self.host = None
+        self._last_tried_hosts = []
         self.password = os.environ.get('VERTEXLAB_OBS_PASSWORD', os.environ.get('RACELAB_OBS_PASSWORD', ''))
         self.external_recording = False
         self.external_paused = False
@@ -146,18 +180,23 @@ class OBS:
 
     def _open_socket(self, port):
         import websocket
-        urls = (f'ws://127.0.0.1:{port}', f'ws://[::1]:{port}')
+        hosts = _local_obs_hosts(self.host)
+        self._last_tried_hosts = list(hosts)
+        no_proxy = list(dict.fromkeys([*hosts, 'localhost']))
         first_refused = None
         last_error = None
-        for url in urls:
+        for host in hosts:
             try:
-                return websocket.create_connection(
-                    url,
-                    timeout=4,
+                ws = websocket.create_connection(
+                    _ws_url(host, port),
+                    timeout=2,
                     suppress_origin=True,
                     http_proxy_host=None,
-                    http_no_proxy=['127.0.0.1', '::1', 'localhost'],
+                    http_no_proxy=no_proxy,
                 )
+                if hasattr(ws, 'settimeout'):
+                    ws.settimeout(4)
+                return ws, host
             except ConnectionRefusedError as exc:
                 if first_refused is None:
                     first_refused = exc
@@ -169,7 +208,7 @@ class OBS:
     def _connect_once(self, port, password):
         state = {'stage': 'connect', 'auth_required': False}
         try:
-            self.ws = self._open_socket(port)
+            self.ws, connected_host = self._open_socket(port)
             state['stage'] = 'hello'
             hello = self._read()
             if not isinstance(hello, dict) or hello.get('op') != 0:
@@ -192,24 +231,26 @@ class OBS:
             state['stage'] = 'status'
             status = self.request('GetRecordStatus')
             self._update_record_state(status)
+            return connected_host
         except Exception as exc:
             exc._obs_stage = state['stage']
             exc._obs_auth_required = state['auth_required']
             raise
 
     @staticmethod
-    def _format_connect_error(port, stage, auth_required, password, exc):
+    def _format_connect_error(port, stage, auth_required, password, exc, tried_hosts=None):
+        tried = f" ({', '.join(tried_hosts)})" if tried_hosts else ''
         if isinstance(exc, ModuleNotFoundError):
             return 'Falta el módulo WebSocket de OBS en esta instalación de VertexConnect.'
         if stage == 'connect':
             if isinstance(exc, ConnectionRefusedError):
                 return (
-                    f'OBS no responde en el puerto {port}. Abre OBS y verifica que '
+                    f'OBS no responde en el puerto {port}{tried}. Abre OBS y verifica que '
                     '«Activar servidor WebSocket» esté activado y aplicado en ese puerto.'
                 )
             if isinstance(exc, (TimeoutError, socket.timeout)):
                 return (
-                    f'Tiempo de espera agotado al conectar con OBS en el puerto {port}. '
+                    f'Tiempo de espera agotado al conectar con OBS en el puerto {port}{tried}. '
                     'Revisa si un firewall bloquea la conexión local.'
                 )
             if type(exc).__name__ == 'WebSocketBadStatusException' or 'Handshake status' in str(exc):
@@ -248,19 +289,21 @@ class OBS:
             raise ValueError('Puerto OBS inválido')
         candidate_password = password if password else self.password
         used_password = candidate_password
+        connected_host = None
         try:
             try:
-                self._connect_once(self.port, candidate_password)
+                connected_host = self._connect_once(self.port, candidate_password)
             except Exception as first_exc:
                 stage = getattr(first_exc, '_obs_stage', 'connect')
                 auth_required = getattr(first_exc, '_obs_auth_required', False)
                 trimmed = candidate_password.strip()
                 if stage == 'identify' and auth_required and trimmed != candidate_password:
                     self.disconnect()
-                    self._connect_once(self.port, trimmed)
+                    connected_host = self._connect_once(self.port, trimmed)
                     used_password = trimmed
                 else:
                     raise
+            self.host = connected_host
             self.password = used_password
             self.enabled = True
             self.error = None
@@ -268,8 +311,11 @@ class OBS:
             stage = getattr(e, '_obs_stage', 'connect')
             auth_required = getattr(e, '_obs_auth_required', False)
             self.disconnect()
-            logging.warning('OBS connect failed (port=%s, stage=%s, auth=%s): %r', self.port, stage, auth_required, e)
-            self.error = self._format_connect_error(self.port, stage, auth_required, candidate_password, e)
+            logging.warning('OBS connect failed (port=%s, hosts=%s, stage=%s, auth=%s): %r',
+                            self.port, self._last_tried_hosts, stage, auth_required, e)
+            self.error = self._format_connect_error(
+                self.port, stage, auth_required, candidate_password, e, tried_hosts=self._last_tried_hosts
+            )
             raise ValueError(self.error) from e
 
     def disconnect(self):

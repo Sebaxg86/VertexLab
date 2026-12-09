@@ -4,6 +4,7 @@ const OBS_CHECK_KEYS=['scene','format','encoder','video'];
 let state=null,step=1,furthestStep=1,busy=false,polling=false,obsVerified=false,initialized=false,quickMode=false,activeMode=null;
 let obsChecks={scene:false,format:false,encoder:false,video:false};
 let modalSceneFeedback='';
+let showingObsBusyError=false;
 
 async function request(name,body){
  const response=await fetch('/api/'+name,body===undefined?{cache:'no-store'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -12,6 +13,7 @@ async function request(name,body){
  return result;
 }
 function error(message){
+ showingObsBusyError=false;
  el('connection-error').hidden=!message;
  el('connection-error').textContent=message||'';
  el('connection-error').title=message||'';
@@ -233,8 +235,8 @@ function render(){
 
  const obsBusyMsg=externalObs?(state.obs.externalPaused?'OBS tiene una grabación pausada. Detenla en OBS antes de iniciar una sesión para grabar video.':'OBS ya graba por tu cuenta. Detén esa grabación en OBS antes de iniciar una sesión.'):'';
  if(!busy&&!c.error){
-  if(obsBusyMsg)error(obsBusyMsg);
-  else if(el('connection-error').textContent.startsWith('OBS '))error('');
+  if(obsBusyMsg){error(obsBusyMsg);showingObsBusyError=true;}
+  else if(showingObsBusyError)error('');
  }
  renderHub(c);
 }

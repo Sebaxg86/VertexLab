@@ -139,3 +139,25 @@ class OBSConnectionPresenceTests(unittest.TestCase):
 
         self.assertIn('OBS', str(ctx.exception))
         self.assertIn('requiere contraseña', str(ctx.exception))
+
+    def test_connect_falls_back_to_detected_lan_ip(self):
+        obs = OBS()
+        seen_urls = []
+        seen_no_proxy = []
+        fake_sock = _LoopbackObsSocket()
+
+        def fake_create_connection(url, **kwargs):
+            seen_urls.append(url)
+            seen_no_proxy.append(kwargs.get('http_no_proxy'))
+            if url in ('ws://127.0.0.1:4455', 'ws://[::1]:4455'):
+                raise ConnectionRefusedError('loopback refused')
+            return fake_sock
+
+        with patch('obs_control._local_obs_hosts', return_value=['127.0.0.1', '::1', '192.168.1.213']):
+            with patch.dict(sys.modules, {'websocket': SimpleNamespace(create_connection=fake_create_connection)}):
+                obs.connect(4455, '')
+
+        self.assertEqual(seen_urls, ['ws://127.0.0.1:4455', 'ws://[::1]:4455', 'ws://192.168.1.213:4455'])
+        self.assertEqual(obs.host, '192.168.1.213')
+        self.assertIn('192.168.1.213', seen_no_proxy[-1])
+        self.assertTrue(obs.status()['connected'])
