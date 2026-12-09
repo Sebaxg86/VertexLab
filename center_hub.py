@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import portable
@@ -133,12 +134,17 @@ class _TransientSyncError(Exception):
 class CenterHubSync:
     """Persistent queue + background uploader connecting VertexConnect Center to a center Hub."""
 
+    multipart_threshold_bytes = 32 * 1024 * 1024
+    multipart_part_bytes = 24 * 1024 * 1024
+    min_multipart_part_bytes = 5 * 1024 * 1024
+    part_max_retries = 3
+
     def __init__(
         self,
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.4',
+        agent_version='0.3.5',
         heartbeat_interval=30.0,
         http_opener=None,
     ):
@@ -277,8 +283,7 @@ class CenterHubSync:
         except (urllib.error.URLError, TimeoutError, OSError) as err:
             raise _TransientSyncError(str(err)) from err
 
-    def _upload_file_stream(self, url, token, file_path: Path, content_type: str, timeout=300.0):
-        size = file_path.stat().st_size
+    def _put_body(self, url, token, body, size: int, content_type: str, timeout=300.0):
         headers = {
             'Authorization': f'Bearer {token}',
             'Accept': 'application/json',
@@ -286,27 +291,104 @@ class CenterHubSync:
             'Content-Length': str(size),
             'User-Agent': self._user_agent(),
         }
-        with file_path.open('rb') as stream:
-            req = urllib.request.Request(url, data=stream, headers=headers, method='PUT')
+        req = urllib.request.Request(url, data=body, headers=headers, method='PUT')
+        try:
+            with self.http_opener(req, timeout=timeout) as resp:
+                status = getattr(resp, 'status', 200)
+                raw = resp.read()
+                if 200 <= status < 300:
+                    return json.loads(raw.decode('utf-8')) if raw else {'ok': True}
+                raise _TransientSyncError(f'HTTP {status}')
+        except urllib.error.HTTPError as err:
+            raw_err = b''
             try:
-                with self.http_opener(req, timeout=timeout) as resp:
-                    status = getattr(resp, 'status', 200)
-                    raw = resp.read()
-                    if 200 <= status < 300:
-                        return json.loads(raw.decode('utf-8')) if raw else {'ok': True}
-                    raise _TransientSyncError(f'HTTP {status}')
-            except urllib.error.HTTPError as err:
-                raw_err = b''
-                try:
-                    raw_err = err.read()
-                except Exception:
-                    pass
-                detail = raw_err.decode('utf-8', errors='replace')[:180]
-                if err.code in (400, 401, 403, 404, 413):
-                    raise _PermanentHttpError(f'HTTP {err.code}: {detail}') from err
-                raise _TransientSyncError(f'HTTP {err.code}: {detail}') from err
-            except (urllib.error.URLError, TimeoutError, OSError) as err:
-                raise _TransientSyncError(str(err)) from err
+                raw_err = err.read()
+            except Exception:
+                pass
+            detail = raw_err.decode('utf-8', errors='replace')[:180]
+            if err.code in (400, 401, 403, 404, 413):
+                raise _PermanentHttpError(f'HTTP {err.code}: {detail}') from err
+            raise _TransientSyncError(f'HTTP {err.code}: {detail}') from err
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            raise _TransientSyncError(str(err)) from err
+
+    def _upload_file_stream(self, url, token, file_path: Path, content_type: str, timeout=300.0):
+        size = file_path.stat().st_size
+        with file_path.open('rb') as stream:
+            return self._put_body(url, token, stream, size, content_type, timeout=timeout)
+
+    def _upload_bytes_chunk(self, url, token, chunk: bytes, content_type='application/octet-stream', timeout=180.0):
+        return self._put_body(url, token, chunk, len(chunk), content_type, timeout=timeout)
+
+    def _upload_file_multipart(self, base_media_url, token, file_path: Path, content_type: str, timeout=180.0):
+        start_res = self._request_json('POST', f'{base_media_url}/multipart/start', token, payload={}, timeout=30.0)
+        upload_id = str((start_res or {}).get('uploadId') or '').strip()
+        if not upload_id:
+            raise _TransientSyncError('El Hub no devolvió uploadId para la carga por partes')
+
+        raw_part_size = (start_res or {}).get('partSize')
+        part_size = int(raw_part_size) if isinstance(raw_part_size, (int, float)) and raw_part_size > 0 else self.multipart_part_bytes
+        part_size = max(self.min_multipart_part_bytes, min(part_size, 48 * 1024 * 1024))
+        encoded_upload_id = urllib.parse.quote(upload_id, safe='')
+
+        uploaded_parts = []
+        try:
+            with file_path.open('rb') as stream:
+                part_number = 1
+                while True:
+                    chunk = stream.read(part_size)
+                    if not chunk:
+                        break
+                    part_url = f'{base_media_url}/multipart/part/{part_number}?uploadId={encoded_upload_id}'
+                    part_res = None
+                    for attempt in range(1, max(1, int(self.part_max_retries)) + 1):
+                        try:
+                            part_res = self._upload_bytes_chunk(
+                                part_url,
+                                token,
+                                chunk,
+                                content_type='application/octet-stream',
+                                timeout=timeout,
+                            )
+                            break
+                        except _TransientSyncError:
+                            if attempt >= max(1, int(self.part_max_retries)):
+                                raise
+                            time.sleep(min(2.0, float(attempt)))
+                    etag = str((part_res or {}).get('etag') or '').strip()
+                    if not etag:
+                        raise _TransientSyncError(f'El Hub no devolvió etag para la parte {part_number}')
+                    uploaded_parts.append({'partNumber': part_number, 'etag': etag})
+                    part_number += 1
+
+            if not uploaded_parts:
+                return self._upload_file_stream(base_media_url, token, file_path, content_type, timeout=timeout)
+
+            return self._request_json(
+                'POST',
+                f'{base_media_url}/multipart/complete',
+                token,
+                payload={'uploadId': upload_id, 'parts': uploaded_parts},
+                timeout=60.0,
+            )
+        except Exception:
+            try:
+                self._request_json(
+                    'POST',
+                    f'{base_media_url}/multipart/abort',
+                    token,
+                    payload={'uploadId': upload_id},
+                    timeout=15.0,
+                )
+            except Exception:
+                pass
+            raise
+
+    def _upload_media(self, base_media_url, token, file_path: Path, content_type: str, timeout=300.0):
+        size = file_path.stat().st_size
+        if size > self.multipart_threshold_bytes:
+            return self._upload_file_multipart(base_media_url, token, file_path, content_type, timeout=min(timeout, 180.0))
+        return self._upload_file_stream(base_media_url, token, file_path, content_type, timeout=timeout)
 
     def send_heartbeat(self):
         if not self.is_configured():
@@ -401,7 +483,7 @@ class CenterHubSync:
             raise _TransientSyncError('El Hub del centro no devolvió session_id')
 
         # 1. Telemetry JSONL
-        self._upload_file_stream(
+        self._upload_media(
             f'{hub_url}/api/rigs/ingest/{session_id}/media/telemetry',
             token,
             jsonl_path,
@@ -415,7 +497,7 @@ class CenterHubSync:
             export_meta = dict(meta)
             export_meta.pop('videoPath', None)
             portable.export_session(export_meta, jsonl_path, vrtx_path)
-            self._upload_file_stream(
+            self._upload_media(
                 f'{hub_url}/api/rigs/ingest/{session_id}/media/archive',
                 token,
                 vrtx_path,
@@ -423,12 +505,12 @@ class CenterHubSync:
                 timeout=120.0,
             )
 
-        # 3. MP4 video (remux moov atom to front first, then stream directly)
+        # 3. MP4 video (remux moov atom to front first, then upload directly or in multipart chunks)
         video_candidate = meta.get('videoPath')
         video_path = Path(video_candidate) if video_candidate else (self.data_dir / f'{sid}.mp4')
         if video_path.is_file() and video_path.suffix.lower() == '.mp4':
             faststart_path = remux_mp4_faststart(video_path)
-            self._upload_file_stream(
+            self._upload_media(
                 f'{hub_url}/api/rigs/ingest/{session_id}/media/video',
                 token,
                 faststart_path,

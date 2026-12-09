@@ -366,6 +366,121 @@ class CenterHubSyncTests(unittest.TestCase):
                 finally:
                     runtime.close()
 
+    def test_large_video_uses_multipart_upload_with_part_retry(self):
+        import urllib.parse
+
+        test_token = 'lcpc_rig_' + 'c' * 48
+        session_uuid = '00000000-0000-4000-8000-000000009002'
+        sample_upload_id = 'mpu/slash+plus=eq'
+        state = {
+            'parts': {},
+            'part2_failed_once': False,
+            'completed_video': None,
+            'user_agents': [],
+        }
+
+        class MultipartMockHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
+                state['user_agents'].append(self.headers.get('User-Agent'))
+                if self.path == '/api/rigs/ingest':
+                    payload = json.dumps({'accepted': True, 'session_id': session_uuid}).encode()
+                elif self.path == f'/api/rigs/ingest/{session_uuid}/media/video/multipart/start':
+                    payload = json.dumps({'uploadId': sample_upload_id, 'partSize': 1024}).encode()
+                elif self.path == f'/api/rigs/ingest/{session_uuid}/media/video/multipart/complete':
+                    self.assert_parts = body
+                    ordered = sorted(body['parts'], key=lambda p: p['partNumber'])
+                    chunks = []
+                    for item in ordered:
+                        num = item['partNumber']
+                        saved = state['parts'][num]
+                        assert saved['etag'] == item['etag']
+                        chunks.append(saved['bytes'])
+                    state['completed_video'] = b''.join(chunks)
+                    payload = json.dumps({'ok': True, 'r2_key': f'video/sim-1/{session_uuid}.mp4'}).encode()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_PUT(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                data = self.rfile.read(length) if length else b''
+                state['user_agents'].append(self.headers.get('User-Agent'))
+                parsed = urllib.parse.urlparse(self.path)
+                prefix = f'/api/rigs/ingest/{session_uuid}/media/video/multipart/part/'
+                if parsed.path.startswith(prefix):
+                    part_num = int(parsed.path[len(prefix):])
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    if qs.get('uploadId') != [sample_upload_id]:
+                        self.send_response(400)
+                        self.end_headers()
+                        return
+                    if part_num == 2 and not state['part2_failed_once']:
+                        state['part2_failed_once'] = True
+                        self.send_response(503)
+                        self.end_headers()
+                        return
+                    etag = f'"etag-{part_num}"'
+                    state['parts'][part_num] = {'etag': etag, 'bytes': data}
+                    payload = json.dumps({'partNumber': part_num, 'etag': etag}).encode()
+                else:
+                    payload = json.dumps({'ok': True}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(('127.0.0.1', 0), MultipartMockHandler)
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                data_dir = base / 'sessions'
+                data_dir.mkdir()
+                cfg = ConnectConfig(base / 'connect.json', default_data=data_dir)
+                cfg.set_hub(
+                    enabled=True,
+                    hub_url=f'http://127.0.0.1:{server.server_port}',
+                    token=test_token,
+                    delete_local_video=False,
+                )
+                sync = CenterHubSync(cfg, data_dir, lambda: {'connect': {'simConnected': True}, 'recording': False})
+                sync.multipart_threshold_bytes = 1024
+                sync.min_multipart_part_bytes = 256
+
+                meta = self._write_sample_session(data_dir, 'stint_big_video', with_video=False)
+                video_bytes = bytes((i % 251) for i in range(3250))
+                mp4_path = data_dir / 'stint_big_video.mp4'
+                mp4_path.write_bytes(video_bytes)
+                meta['videoPath'] = str(mp4_path)
+                (data_dir / 'stint_big_video.json').write_text(json.dumps(meta), encoding='utf-8')
+
+                self.assertTrue(sync.enqueue_session(meta))
+                with patch('center_hub.shutil.which', return_value=None), patch('center_hub.time.sleep'):
+                    self.assertTrue(sync.process_pending_once())
+
+                self.assertEqual(sync.state()['queueDepth'], 0)
+                self.assertTrue(state['part2_failed_once'])
+                self.assertEqual(len(state['parts']), 4)
+                self.assertEqual(state['completed_video'], video_bytes)
+                self.assertTrue(all(ua and ua.startswith('VertexConnect-Center/') for ua in state['user_agents']))
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == '__main__':
     unittest.main()
