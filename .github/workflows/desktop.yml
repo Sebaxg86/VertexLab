@@ -16,7 +16,8 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements-desktop.txt
       - run: python -m unittest discover -s tests
-      - run: python tools/build_desktop.py
+      - run: python tools/build_desktop.py --edition personal
+      - run: python tools/build_desktop.py --edition center
       - name: Build installer
         shell: pwsh
         run: |
@@ -24,12 +25,19 @@ jobs:
           if (-not $compiler) { throw 'Inno Setup compiler is required on the Windows build image' }
           & $compiler installer\VertexLab.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $compiler installer\VertexConnectCenter.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $centerSetup = Get-ChildItem dist\installer\VertexConnect-Center-Setup-*.exe | Select-Object -First 1
+          if ($centerSetup) {
+            Copy-Item $centerSetup.FullName dist\installer\VertexConnect-Center-Setup.exe -Force
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: VertexLab-Windows
           path: |
             dist/installer/*.exe
             dist/VertexConnect/**
+            dist/VertexConnectCenter/**
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
