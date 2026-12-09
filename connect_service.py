@@ -1,4 +1,5 @@
 """Capture service used by the Windows companion, sharing the existing web app."""
+import logging
 import os
 import socket
 import threading
@@ -117,6 +118,16 @@ class ConnectRuntime(Runtime):
             self.monitor_thread.start()
         if self.hub_sync:
             self.hub_sync.start()
+        if self.edition == CENTER:
+            try:
+                tel_dir = self.config.values.get('iracingTelemetryDir') or None
+                ini_info = inspect_iracing_app_ini(telemetry_dir=tel_dir)
+                if ini_info.get('exists') and not ini_info.get('ready'):
+                    enable_iracing_auto_log(telemetry_dir=tel_dir)
+                    self._ini_cache = None
+                    logging.info('Enabled irsdkAutoLogDisk=1 in iRacing app.ini for Center rig')
+            except Exception as err:
+                logging.warning('Could not auto-enable iRacing disk telemetry: %r', err)
 
     def watch_obs(self):
         while not self.monitor_stop.wait(2):

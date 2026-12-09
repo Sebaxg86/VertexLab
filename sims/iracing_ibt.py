@@ -485,7 +485,6 @@ def find_matching_ibts(
     directory = Path(telemetry_dir)
     if not directory.is_dir():
         return []
-    candidates = sorted(directory.glob('*.ibt'), key=lambda p: p.stat().st_mtime, reverse=True)
     target_sub = session_meta.get('iracingSubSessionId')
     target_sid = session_meta.get('iracingSessionId')
     target_track = session_meta.get('trackId')
@@ -493,44 +492,53 @@ def find_matching_ibts(
     created = session_meta.get('created')
     ended = session_meta.get('ended')
 
-    matched = []
-    for path in candidates[:30]:
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        if started_after is not None and stat.st_mtime < started_after - 5.0:
-            continue
-        if created is not None and stat.st_mtime < float(created) - 60.0:
-            continue
-        if stability_seconds > 0 and timeout > 0:
-            if not _wait_for_stable_file(path, stability_seconds=stability_seconds, timeout=timeout):
+    def _scan():
+        candidates = sorted(directory.glob('*.ibt'), key=lambda p: p.stat().st_mtime, reverse=True)
+        matched = []
+        for path in candidates[:30]:
+            try:
+                stat = path.stat()
+            except OSError:
                 continue
-        try:
-            parsed = _read_ibt_metadata_only(path)
-        except (OSError, ValueError):
-            continue
-        if parsed is None:
-            continue
-        _, disk, info = parsed
-        if ended is not None and disk.session_start_date > 0 and disk.session_start_date > float(ended) + 60.0:
-            continue
-        if target_sub and info.get('iracingSubSessionId') and info['iracingSubSessionId'] != target_sub:
-            continue
-        if target_sid and info.get('iracingSessionId') and info['iracingSessionId'] != target_sid:
-            continue
-        if target_track is not None and info.get('trackId') is not None and info['trackId'] != target_track:
-            continue
-        if target_car is not None and info.get('carId') is not None and info['carId'] != target_car:
-            continue
-        if live_st_range is not None and disk.session_end_time >= disk.session_start_time > 0:
-            min_st, max_st = live_st_range
-            if disk.session_end_time < min_st - 5.0 or disk.session_start_time > max_st + 5.0:
+            if started_after is not None and stat.st_mtime < started_after - 5.0:
                 continue
-        matched.append((disk.session_start_time, stat.st_mtime, path))
+            if created is not None and stat.st_mtime < float(created) - 60.0:
+                continue
+            if stability_seconds > 0 and timeout > 0:
+                if not _wait_for_stable_file(path, stability_seconds=stability_seconds, timeout=timeout):
+                    continue
+            try:
+                parsed = _read_ibt_metadata_only(path)
+            except (OSError, ValueError):
+                continue
+            if parsed is None:
+                continue
+            _, disk, info = parsed
+            if ended is not None and disk.session_start_date > 0 and disk.session_start_date > float(ended) + 60.0:
+                continue
+            if target_sub and info.get('iracingSubSessionId') and info['iracingSubSessionId'] != target_sub:
+                continue
+            if target_sid and info.get('iracingSessionId') and info['iracingSessionId'] != target_sid:
+                continue
+            if target_track is not None and info.get('trackId') is not None and info['trackId'] != target_track:
+                continue
+            if target_car is not None and info.get('carId') is not None and info['carId'] != target_car:
+                continue
+            if live_st_range is not None and disk.session_end_time >= disk.session_start_time > 0:
+                min_st, max_st = live_st_range
+                if disk.session_end_time < min_st - 5.0 or disk.session_start_time > max_st + 5.0:
+                    continue
+            matched.append((disk.session_start_time, stat.st_mtime, path))
 
-    matched.sort(key=lambda item: (item[0], item[1]))
-    return [item[2] for item in matched]
+        matched.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in matched]
+
+    deadline = time.monotonic() + max(0.0, float(timeout or 0.0))
+    while True:
+        found = _scan()
+        if found or time.monotonic() >= deadline:
+            return found
+        time.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
 
 
 def find_matching_ibt(telemetry_dir, session_meta, started_after=None, stability_seconds=0.0, timeout=0.0):

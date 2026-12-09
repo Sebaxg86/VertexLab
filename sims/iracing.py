@@ -1,5 +1,6 @@
 """iRacing adapter: stint lifecycle, OBS-synced .ibt reconciliation, and .rpy association."""
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -36,7 +37,7 @@ class IracingAdapter:
         replay_dir=None,
         reconcile_ibt=True,
         ibt_stability_seconds=0.25,
-        ibt_wait_timeout=2.0,
+        ibt_wait_timeout=5.0,
         replay_stability_seconds=0.25,
         replay_wait_timeout=1.5,
     ):
@@ -193,6 +194,7 @@ class IracingAdapter:
                     timeout=self.ibt_wait_timeout,
                 )
                 if ibt_paths:
+                    logging.info('Reconciling iRacing session %s with %d .ibt file(s)', sid, len(ibt_paths))
                     reconciled_meta, reconciled_rows = reconcile_session_with_ibts(updated, live_rows, ibt_paths)
                     if reconciled_meta.get('telemetrySource') == 'ibt' and reconciled_rows:
                         tmp_jsonl = jsonl_path.with_suffix('.jsonl.tmp')
@@ -213,9 +215,11 @@ class IracingAdapter:
                             changed = True
                     except Exception:
                         pass
-            except Exception:
+                else:
+                    logging.warning('No matching .ibt file found for iRacing session %s in %s', sid, self.telemetry_dir)
+            except Exception as exc:
                 # Never fail or discard a recorded live session if .ibt is unavailable or unreadable.
-                pass
+                logging.warning('iRacing .ibt reconciliation failed for %s: %r', sid, exc)
 
         # 2. Associate newly saved .rpy replay files (e.g. Coaching sessions with Luis).
         baseline = self._replay_snapshots.pop(sid, None)

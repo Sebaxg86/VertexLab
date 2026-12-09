@@ -115,12 +115,26 @@ def _extract_laps(rows):
 
 def _clean_vertex_meta(meta):
     keep = (
-        'id', 'name', 'sim', 'carName', 'carId', 'carClass', 'carClassName',
+        'id', 'name', 'sim', 'version', 'offset', 'syncState',
+        'carName', 'carId', 'carClass', 'carClassName',
         'trackName', 'trackShortName', 'trackConfig', 'trackId', 'trackLengthM',
         'sessionType', 'telemetrySource', 'iracingSessionId', 'iracingSubSessionId',
         'iracingSessionNum', 'incidents', 'officialRace', 'duration', 'created', 'ended',
+        'shiftLights', 'sectors', 'originLatLon', 'events',
     )
-    return {k: meta[k] for k in keep if k in meta and meta[k] is not None}
+    cleaned = {k: meta[k] for k in keep if k in meta and meta[k] is not None}
+    segments = meta.get('syncSegments')
+    if isinstance(segments, list) and segments:
+        compact_segs = []
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            compact = {k: seg[k] for k in ('tStart', 'tEnd', 'videoStart', 'uncertainty') if k in seg and seg[k] is not None}
+            if 'tStart' in compact and 'tEnd' in compact and 'videoStart' in compact:
+                compact_segs.append(compact)
+        if compact_segs:
+            cleaned['syncSegments'] = compact_segs
+    return cleaned
 
 
 class _PermanentHttpError(Exception):
@@ -144,7 +158,7 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.5',
+        agent_version='0.3.6',
         heartbeat_interval=30.0,
         http_opener=None,
     ):

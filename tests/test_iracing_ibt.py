@@ -428,6 +428,38 @@ class IracingIbtTests(unittest.TestCase):
             finally:
                 rt.close()
 
+    def test_find_matching_ibts_polls_until_delayed_ibt_appears(self):
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tel_dir = Path(tmp)
+            samples = [
+                self._make_sample(10.0 + k * 0.1, 1, k * 0.1, k * 0.05, k * 0.1)
+                for k in range(5)
+            ]
+            ibt_bytes = self.builder.build_ibt(samples, start_date=1735000000)
+            target = tel_dir / 'delayed.ibt'
+            meta = dict(
+                sim=SIM_IRACING,
+                created=time.time() - 5.0,
+                ended=time.time() + 5.0,
+                carId=169,
+                trackId=163,
+                iracingSessionId=123456,
+                iracingSubSessionId=654321,
+            )
+
+            def write_later():
+                time.sleep(0.15)
+                target.write_bytes(ibt_bytes)
+
+            writer = threading.Thread(target=write_later, daemon=True)
+            writer.start()
+            matched = find_matching_ibts(tel_dir, meta, stability_seconds=0.0, timeout=1.5)
+            writer.join(timeout=2.0)
+            self.assertEqual(matched, [target])
+
 
 if __name__ == '__main__':
     unittest.main()

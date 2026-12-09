@@ -168,6 +168,17 @@ class CenterHubSyncTests(unittest.TestCase):
             'name': 'Laguna Seca Test',
             'sim': 'iracing',
             'version': 2,
+            'offset': 0,
+            'syncState': 'estimated',
+            'syncSegments': [{
+                'tStart': 0.0,
+                'tEnd': 125.0,
+                'videoStart': 0.0,
+                'uncertainty': 0.0,
+                'anchorObservations': [{'wall': 1.0, 'video': 0.0}],
+            }],
+            'shiftLights': {'firstRpm': 5800.0, 'redlineRpm': 7000.0},
+            'sectors': [{'num': 0, 'startPct': 0.0}, {'num': 1, 'startPct': 0.5}],
             'created': 1_765_000_000.0,
             'ended': 1_765_000_125.0,
             'duration': 125.0,
@@ -302,6 +313,12 @@ class CenterHubSyncTests(unittest.TestCase):
                 self.assertEqual(len(received['ingest']), 1)
                 self.assertEqual(received['ingest'][0]['official_race']['finish_position'], 1)
                 self.assertGreaterEqual(len(received['ingest'][0]['laps']), 1)
+                vmeta = received['ingest'][0]['vertex_meta']
+                self.assertEqual(vmeta['version'], 2)
+                self.assertEqual(vmeta['syncState'], 'estimated')
+                self.assertEqual(vmeta['syncSegments'], [{'tStart': 0.0, 'tEnd': 125.0, 'videoStart': 0.0, 'uncertainty': 0.0}])
+                self.assertEqual(vmeta['shiftLights']['redlineRpm'], 7000.0)
+                self.assertEqual(len(vmeta['sectors']), 2)
                 self.assertIn(f'/api/rigs/ingest/{session_uuid}/media/telemetry', received['uploads'])
                 self.assertIn(f'/api/rigs/ingest/{session_uuid}/media/archive', received['uploads'])
                 self.assertIn(f'/api/rigs/ingest/{session_uuid}/media/video', received['uploads'])
