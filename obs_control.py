@@ -2,7 +2,9 @@
 import base64
 import hashlib
 import json
+import logging
 import os
+import socket
 import time
 import uuid
 
@@ -142,6 +144,101 @@ class OBS:
         self.external_recording = active and not self.owned
         self.external_paused = active and paused and not self.owned
 
+    def _open_socket(self, port):
+        import websocket
+        urls = (f'ws://127.0.0.1:{port}', f'ws://[::1]:{port}')
+        first_refused = None
+        last_error = None
+        for url in urls:
+            try:
+                return websocket.create_connection(
+                    url,
+                    timeout=4,
+                    suppress_origin=True,
+                    http_proxy_host=None,
+                    http_no_proxy=['127.0.0.1', '::1', 'localhost'],
+                )
+            except ConnectionRefusedError as exc:
+                if first_refused is None:
+                    first_refused = exc
+                last_error = exc
+            except OSError as exc:
+                last_error = exc
+        raise (first_refused or last_error)
+
+    def _connect_once(self, port, password):
+        state = {'stage': 'connect', 'auth_required': False}
+        try:
+            self.ws = self._open_socket(port)
+            state['stage'] = 'hello'
+            hello = self._read()
+            if not isinstance(hello, dict) or hello.get('op') != 0:
+                raise ValueError('OBS no envió el saludo WebSocket v5')
+            state['stage'] = 'identify'
+            identify = dict(rpcVersion=1, eventSubscriptions=0)
+            auth = (hello.get('d') or {}).get('authentication')
+            state['auth_required'] = bool(auth)
+            if auth:
+                secret = base64.b64encode(
+                    hashlib.sha256((password + auth['salt']).encode()).digest()
+                ).decode()
+                identify['authentication'] = base64.b64encode(
+                    hashlib.sha256((secret + auth['challenge']).encode()).digest()
+                ).decode()
+            self.ws.send(json.dumps(dict(op=1, d=identify)))
+            reply = self._read()
+            if not isinstance(reply, dict) or reply.get('op') != 2:
+                raise ValueError('OBS rechazó la autenticación')
+            state['stage'] = 'status'
+            status = self.request('GetRecordStatus')
+            self._update_record_state(status)
+        except Exception as exc:
+            exc._obs_stage = state['stage']
+            exc._obs_auth_required = state['auth_required']
+            raise
+
+    @staticmethod
+    def _format_connect_error(port, stage, auth_required, password, exc):
+        if isinstance(exc, ModuleNotFoundError):
+            return 'Falta el módulo WebSocket de OBS en esta instalación de VertexConnect.'
+        if stage == 'connect':
+            if isinstance(exc, ConnectionRefusedError):
+                return (
+                    f'OBS no responde en el puerto {port}. Abre OBS y verifica que '
+                    '«Activar servidor WebSocket» esté activado y aplicado en ese puerto.'
+                )
+            if isinstance(exc, (TimeoutError, socket.timeout)):
+                return (
+                    f'Tiempo de espera agotado al conectar con OBS en el puerto {port}. '
+                    'Revisa si un firewall bloquea la conexión local.'
+                )
+            if type(exc).__name__ == 'WebSocketBadStatusException' or 'Handshake status' in str(exc):
+                return (
+                    f'El puerto {port} respondió con HTTP y no es el servidor WebSocket de OBS. '
+                    'Revisa si otra app usa ese puerto.'
+                )
+            return f'No se pudo abrir conexión con OBS en el puerto {port} ({type(exc).__name__}: {str(exc)[:100]}).'
+        if stage == 'hello':
+            return (
+                f'El puerto {port} no envió el saludo WebSocket v5 de OBS. '
+                'Verifica que uses OBS Studio 28 o superior con WebSocket v5.'
+            )
+        if stage == 'identify':
+            if auth_required and not password:
+                return (
+                    'OBS requiere contraseña de WebSocket. Cópiala desde Mostrar información '
+                    'de conexión o desactiva la autenticación en OBS.'
+                )
+            if auth_required:
+                return (
+                    'OBS rechazó la contraseña de WebSocket. Verifica la contraseña exacta en '
+                    'Herramientas → Ajustes del servidor WebSocket → Mostrar información de conexión.'
+                )
+            return f'OBS rechazó el saludo Identify ({type(exc).__name__}: {str(exc)[:100]}).'
+        if stage == 'status':
+            return f'OBS conectó, pero falló GetRecordStatus ({str(exc)[:100]}).'
+        return f'No se pudo conectar a OBS ({type(exc).__name__}: {str(exc)[:100]}). Revisa WebSocket, puerto y contraseña.'
+
     def connect(self, port=4455, password=''):
         if self.owned:
             raise ValueError('Termina la sesión antes de reconectar OBS')
@@ -149,35 +246,38 @@ class OBS:
         self.port = int(port)
         if not 1 <= self.port <= 65535:
             raise ValueError('Puerto OBS inválido')
-        self.password = password or self.password
+        candidate_password = password if password else self.password
+        used_password = candidate_password
         try:
-            import websocket
-            self.ws = websocket.create_connection(
-                f'ws://127.0.0.1:{self.port}', timeout=2, suppress_origin=True,
-                http_proxy_host=None, http_no_proxy=['127.0.0.1'])
-            hello = self._read()
-            if hello.get('op') != 0:
-                raise ValueError('OBS no envió el saludo WebSocket v5')
-            identify = dict(rpcVersion=1, eventSubscriptions=0)
-            auth = hello['d'].get('authentication')
-            if auth:
-                secret = base64.b64encode(hashlib.sha256((self.password+auth['salt']).encode()).digest()).decode()
-                identify['authentication'] = base64.b64encode(hashlib.sha256((secret+auth['challenge']).encode()).digest()).decode()
-            self.ws.send(json.dumps(dict(op=1, d=identify)))
-            if self._read().get('op') != 2:
-                raise ValueError('OBS rechazó la autenticación')
-            status = self.request('GetRecordStatus')
-            self._update_record_state(status)
+            try:
+                self._connect_once(self.port, candidate_password)
+            except Exception as first_exc:
+                stage = getattr(first_exc, '_obs_stage', 'connect')
+                auth_required = getattr(first_exc, '_obs_auth_required', False)
+                trimmed = candidate_password.strip()
+                if stage == 'identify' and auth_required and trimmed != candidate_password:
+                    self.disconnect()
+                    self._connect_once(self.port, trimmed)
+                    used_password = trimmed
+                else:
+                    raise
+            self.password = used_password
             self.enabled = True
             self.error = None
         except Exception as e:
+            stage = getattr(e, '_obs_stage', 'connect')
+            auth_required = getattr(e, '_obs_auth_required', False)
             self.disconnect()
-            self.error = 'No se pudo conectar a OBS. Revisa WebSocket, puerto y contraseña.'
+            logging.warning('OBS connect failed (port=%s, stage=%s, auth=%s): %r', self.port, stage, auth_required, e)
+            self.error = self._format_connect_error(self.port, stage, auth_required, candidate_password, e)
             raise ValueError(self.error) from e
 
     def disconnect(self):
         if self.ws:
-            self.ws.close()
+            try:
+                self.ws.close()
+            except Exception:
+                pass
         self.ws = None
         self.external_recording = False
         self.external_paused = False

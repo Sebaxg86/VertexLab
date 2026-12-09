@@ -326,6 +326,9 @@ class ConnectRuntime(Runtime):
                 # Protect before connecting; never persist plaintext credentials.
                 secret = protect_password(password)
                 super().execute('obs', dict(port=port, password=password))
+                effective_password = getattr(r.obs, 'password', None)
+                if effective_password and effective_password != password:
+                    secret = protect_password(effective_password)
                 self.config.save(obsPort=port, obsSecret=secret)
                 self._sync_obs_scenes()
                 setup = self._refresh_obs_setup()

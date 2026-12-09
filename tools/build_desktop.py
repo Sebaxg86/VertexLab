@@ -48,6 +48,7 @@ def main():
         '--distpath', str(ROOT / 'dist'), '--workpath', str(ROOT / 'build'),
         '--specpath', str(ROOT / 'build'),
         '--collect-all', 'webview', '--collect-all', 'pystray', '--collect-submodules', 'sims',
+        '--collect-submodules', 'websocket',
         '--hidden-import', 'pystray._win32',
         '--add-data', f'{licenses}:licenses',
     ]
