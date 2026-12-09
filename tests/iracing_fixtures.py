@@ -93,6 +93,8 @@ STANDARD_VARS = (
     ('Speed', VAR_TYPE_FLOAT, 1, False, 'm/s', 'GPS vehicle speed'),
     ('VelocityX', VAR_TYPE_FLOAT, 1, False, 'm/s', 'X velocity'),
     ('VelocityY', VAR_TYPE_FLOAT, 1, False, 'm/s', 'Y velocity'),
+    ('Yaw', VAR_TYPE_FLOAT, 1, False, 'rad', 'Yaw orientation'),
+    ('YawRate', VAR_TYPE_FLOAT, 1, False, 'rad/s', 'Yaw rate'),
     ('RPM', VAR_TYPE_FLOAT, 1, False, 'revs/min', 'Engine rpm'),
     ('ShiftIndicatorPct', VAR_TYPE_FLOAT, 1, False, '%', 'DEPRECATED: Shift light percentage 0..1'),
     ('Gear', VAR_TYPE_INT, 1, False, '', '-1=reverse 0=neutral 1..n=current gear'),
@@ -130,6 +132,8 @@ STANDARD_VARS = (
     ('IsOnTrack', VAR_TYPE_BOOL, 1, False, '', '1=Car on track physics running'),
     ('IsReplayPlaying', VAR_TYPE_BOOL, 1, False, '', '0=replay not playing 1=replay playing'),
     ('OnPitRoad', VAR_TYPE_BOOL, 1, False, '', 'Is the player car on pit road'),
+    ('IsDiskLoggingEnabled', VAR_TYPE_BOOL, 1, False, '', '1=Disk telemetry armed'),
+    ('IsDiskLoggingActive', VAR_TYPE_BOOL, 1, False, '', '1=Disk telemetry actively writing'),
     ('LFshockVel_ST', VAR_TYPE_FLOAT, 6, True, 'm/s', '360Hz LF shock velocity'),
 )
 

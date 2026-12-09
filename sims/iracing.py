@@ -8,6 +8,7 @@ from sims.iracing_ibt import IbtFile, find_matching_ibts, reconcile_session_with
 from sims.iracing_yaml import extract_official_race_result
 from sims.iracing_replay import (
     IracingReplayWatcher,
+    candidate_iracing_telemetry_dirs,
     default_iracing_replay_dir,
     default_iracing_telemetry_dir,
 )
@@ -37,10 +38,12 @@ class IracingAdapter:
         replay_dir=None,
         reconcile_ibt=True,
         ibt_stability_seconds=0.25,
-        ibt_wait_timeout=5.0,
+        ibt_wait_timeout=8.0,
         replay_stability_seconds=0.25,
         replay_wait_timeout=1.5,
+        flush_disk_telemetry=None,
     ):
+        self._custom_telemetry_dir = bool(telemetry_dir)
         self.telemetry_dir = Path(telemetry_dir) if telemetry_dir else default_iracing_telemetry_dir()
         self.replay_dir = Path(replay_dir) if replay_dir else default_iracing_replay_dir()
         self.reconcile_ibt = bool(reconcile_ibt)
@@ -48,6 +51,7 @@ class IracingAdapter:
         self.ibt_wait_timeout = ibt_wait_timeout
         self.replay_stability_seconds = replay_stability_seconds
         self.replay_wait_timeout = replay_wait_timeout
+        self.flush_disk_telemetry = flush_disk_telemetry
         self._replay_snapshots = {}
 
     def is_in_event(self, row, manual=False):
@@ -178,6 +182,19 @@ class IracingAdapter:
         # 1. Reconcile against 1..N lossless .ibt files if available (silently fall back to SHM if absent).
         if self.reconcile_ibt and self.telemetry_dir and jsonl_path.is_file():
             try:
+                events = updated.get('events') or []
+                last_reason = events[-1].get('reason') if events and isinstance(events[-1], dict) else None
+                if last_reason != 'iracing-disconnected' and callable(self.flush_disk_telemetry):
+                    try:
+                        self.flush_disk_telemetry()
+                    except Exception:
+                        pass
+
+                search_dirs = (
+                    [self.telemetry_dir]
+                    if self._custom_telemetry_dir
+                    else candidate_iracing_telemetry_dirs(self.telemetry_dir)
+                )
                 live_rows = [
                     json.loads(line)
                     for line in jsonl_path.read_text(encoding='utf-8').splitlines()
@@ -186,7 +203,7 @@ class IracingAdapter:
                 live_sts = [r['raceTime'] for r in live_rows if isinstance(r.get('raceTime'), (int, float))]
                 live_range = (min(live_sts), max(live_sts)) if live_sts else None
                 ibt_paths = find_matching_ibts(
-                    self.telemetry_dir,
+                    search_dirs,
                     updated,
                     started_after=updated.get('created'),
                     live_st_range=live_range,
@@ -194,7 +211,7 @@ class IracingAdapter:
                     timeout=self.ibt_wait_timeout,
                 )
                 if ibt_paths:
-                    logging.info('Reconciling iRacing session %s with %d .ibt file(s)', sid, len(ibt_paths))
+                    logging.info('Reconciling iRacing session %s with %d .ibt file(s) from %s', sid, len(ibt_paths), [str(d) for d in search_dirs])
                     reconciled_meta, reconciled_rows = reconcile_session_with_ibts(updated, live_rows, ibt_paths)
                     if reconciled_meta.get('telemetrySource') == 'ibt' and reconciled_rows:
                         tmp_jsonl = jsonl_path.with_suffix('.jsonl.tmp')
@@ -204,6 +221,13 @@ class IracingAdapter:
                         os.replace(tmp_jsonl, jsonl_path)
                         updated = reconciled_meta
                         changed = True
+                        logging.info(
+                            'Reconciled iRacing session %s -> telemetrySource=%s rows=%d originLatLon=%s',
+                            sid,
+                            updated.get('telemetrySource'),
+                            len(reconciled_rows),
+                            bool(updated.get('originLatLon')),
+                        )
                     try:
                         ibt_yaml = IbtFile(ibt_paths[-1]).yaml_data
                         race_result = extract_official_race_result(
@@ -216,7 +240,7 @@ class IracingAdapter:
                     except Exception:
                         pass
                 else:
-                    logging.warning('No matching .ibt file found for iRacing session %s in %s', sid, self.telemetry_dir)
+                    logging.warning('No matching .ibt file found for iRacing session %s in %s', sid, [str(d) for d in search_dirs])
             except Exception as exc:
                 # Never fail or discard a recorded live session if .ibt is unavailable or unreadable.
                 logging.warning('iRacing .ibt reconciliation failed for %s: %r', sid, exc)

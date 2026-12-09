@@ -1,5 +1,6 @@
 """Pure-Python iRacing .ibt binary telemetry parser and OBS-aligned post-session reconciliation."""
 import math
+import os
 from pathlib import Path
 import statistics
 import time
@@ -481,10 +482,30 @@ def find_matching_ibts(
     stability_seconds=0.0,
     timeout=0.0,
 ):
-    """Locate all .ibt files in telemetry_dir matching session_meta, ordered chronologically."""
-    directory = Path(telemetry_dir)
-    if not directory.is_dir():
+    """Locate all .ibt files in telemetry_dir (single path or iterable) matching session_meta, chronologically."""
+    if isinstance(telemetry_dir, (list, tuple, set)):
+        raw_dirs = list(telemetry_dir)
+    else:
+        raw_dirs = [telemetry_dir] if telemetry_dir is not None else []
+
+    directories = []
+    seen_dirs = set()
+    for raw in raw_dirs:
+        if raw is None:
+            continue
+        d = Path(raw)
+        if not d.is_dir():
+            continue
+        try:
+            key = os.path.normcase(str(d.resolve()))
+        except OSError:
+            key = os.path.normcase(str(d))
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            directories.append(d)
+    if not directories:
         return []
+
     target_sub = session_meta.get('iracingSubSessionId')
     target_sid = session_meta.get('iracingSessionId')
     target_track = session_meta.get('trackId')
@@ -492,10 +513,33 @@ def find_matching_ibts(
     created = session_meta.get('created')
     ended = session_meta.get('ended')
 
+    deadline = time.monotonic() + max(0.0, float(timeout or 0.0))
+
     def _scan():
-        candidates = sorted(directory.glob('*.ibt'), key=lambda p: p.stat().st_mtime, reverse=True)
+        raw_candidates = []
+        seen_files = set()
+        for directory in directories:
+            try:
+                for p in directory.glob('*.ibt'):
+                    try:
+                        rp = p.resolve()
+                        key = os.path.normcase(str(rp))
+                    except OSError:
+                        rp = p
+                        key = os.path.normcase(str(p))
+                    if key in seen_files:
+                        continue
+                    seen_files.add(key)
+                    try:
+                        raw_candidates.append((p.stat().st_mtime, p))
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+
+        raw_candidates.sort(key=lambda item: item[0], reverse=True)
         matched = []
-        for path in candidates[:30]:
+        for _, path in raw_candidates[:30]:
             try:
                 stat = path.stat()
             except OSError:
@@ -505,7 +549,8 @@ def find_matching_ibts(
             if created is not None and stat.st_mtime < float(created) - 60.0:
                 continue
             if stability_seconds > 0 and timeout > 0:
-                if not _wait_for_stable_file(path, stability_seconds=stability_seconds, timeout=timeout):
+                wait_limit = min(3.0, max(0.2, deadline - time.monotonic()))
+                if not _wait_for_stable_file(path, stability_seconds=stability_seconds, timeout=wait_limit):
                     continue
             try:
                 parsed = _read_ibt_metadata_only(path)
@@ -514,7 +559,7 @@ def find_matching_ibts(
             if parsed is None:
                 continue
             _, disk, info = parsed
-            if ended is not None and disk.session_start_date > 0 and disk.session_start_date > float(ended) + 60.0:
+            if ended is not None and disk.session_start_date > 0 and disk.session_start_date > float(ended) + 86400.0:
                 continue
             if target_sub and info.get('iracingSubSessionId') and info['iracingSubSessionId'] != target_sub:
                 continue
@@ -533,7 +578,6 @@ def find_matching_ibts(
         matched.sort(key=lambda item: (item[0], item[1]))
         return [item[2] for item in matched]
 
-    deadline = time.monotonic() + max(0.0, float(timeout or 0.0))
     while True:
         found = _scan()
         if found or time.monotonic() >= deadline:

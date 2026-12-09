@@ -460,6 +460,33 @@ class IracingIbtTests(unittest.TestCase):
             writer.join(timeout=2.0)
             self.assertEqual(matched, [target])
 
+    def test_find_matching_ibts_scans_multiple_dirs_and_allows_timezone_skew(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            dir1 = Path(tmp1)
+            dir2 = Path(tmp2)
+            now = time.time()
+            samples = [
+                self._make_sample(20.0 + k * 0.1, 1, k * 0.1, k * 0.05, k * 0.1)
+                for k in range(5)
+            ]
+            # Simulate 6-hour timezone skew in .ibt diskSubHeader.sessionStartDate
+            ibt_bytes = self.builder.build_ibt(samples, start_date=int(now) + 6 * 3600)
+            target = dir2 / 'onedrive_stint.ibt'
+            target.write_bytes(ibt_bytes)
+            meta = dict(
+                sim=SIM_IRACING,
+                created=now - 5.0,
+                ended=now + 5.0,
+                carId=169,
+                trackId=163,
+                iracingSessionId=123456,
+                iracingSubSessionId=654321,
+            )
+            matched = find_matching_ibts([dir1, dir2], meta, stability_seconds=0.0, timeout=0.0)
+            self.assertEqual(matched, [target])
+
 
 if __name__ == '__main__':
     unittest.main()

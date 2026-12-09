@@ -1,8 +1,9 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from sims.iracing_ini import enable_iracing_auto_log, inspect_iracing_app_ini
+from sims.iracing_ini import enable_all_iracing_auto_logs, enable_iracing_auto_log, inspect_iracing_app_ini
 
 
 class IracingAppIniTests(unittest.TestCase):
@@ -78,6 +79,23 @@ class IracingAppIniTests(unittest.TestCase):
         res2 = enable_iracing_auto_log(ini2)
         self.assertTrue(res2['ready'])
         self.assertIn('[Misc]\nirsdkAutoLogDisk=1\n', ini2.read_text(encoding='utf-8'))
+
+    def test_enable_all_iracing_auto_logs_updates_multiple_ini_files(self):
+        d1 = self.root / 'local' / 'iRacing'
+        d2 = self.root / 'onedrive' / 'iRacing'
+        d1.mkdir(parents=True)
+        d2.mkdir(parents=True)
+        (d1 / 'app.ini').write_text('[Misc]\nirsdkAutoLogDisk=0\n', encoding='utf-8')
+        (d2 / 'app.ini').write_text('[Misc]\nirsdkAutoLogDisk=0\n', encoding='utf-8')
+
+        with patch('sims.iracing_ini.candidate_iracing_dirs', return_value=[d1, d2]), \
+             patch('sims.iracing_ini.windows_documents_dir', return_value=self.root / 'local'):
+            results = enable_all_iracing_auto_logs()
+
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(r['ready'] and r['updated'] for r in results))
+        self.assertTrue(inspect_iracing_app_ini(d1 / 'app.ini')['ready'])
+        self.assertTrue(inspect_iracing_app_ini(d2 / 'app.ini')['ready'])
 
 
 if __name__ == '__main__':

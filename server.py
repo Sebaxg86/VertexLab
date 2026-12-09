@@ -91,6 +91,7 @@ class Runtime:
                 telemetry_dir=ir_cfg.get('telemetryDir') or None,
                 replay_dir=ir_cfg.get('replayDir') or None,
                 reconcile_ibt=ir_cfg.get('reconcileIbt', True),
+                flush_disk_telemetry=lambda: self.iracing_source.flush_disk_telemetry() if self.iracing_source else False,
             ),
         }
         self.recorder = Recorder(self.data, obs or OBS(), ownership_path=ownership_path, adapters=self.adapters)
@@ -129,6 +130,7 @@ class Runtime:
     def start_iracing(self, backend=None, idle_poll=1.0, active_wait=0.02):
         if self.iracing_source is not None and self.iracing_source.status()['running']:
             return self.iracing_source
+        auto_disk = bool(self.adapters[SIM_IRACING].reconcile_ibt) if SIM_IRACING in self.adapters else True
         source = IracingShmSource(
             on_row=self.ingest_row,
             on_disconnect=lambda wall: self.ingest_disconnect(SIM_IRACING, wall),
@@ -136,6 +138,7 @@ class Runtime:
             backend=backend,
             idle_poll=idle_poll,
             active_wait=active_wait,
+            auto_start_disk_telemetry=auto_disk,
         )
         self.iracing_source = source
         self.source_manager.register(source)

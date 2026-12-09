@@ -1,17 +1,22 @@
 """Safe reader and 1-click updater for iRacing Documents/iRacing/app.ini telemetry flags."""
+import os
 import re
 from pathlib import Path
 
-from sims.iracing_replay import windows_documents_dir
+from sims.iracing_replay import candidate_iracing_dirs, windows_documents_dir
 
 _SECTION_RE = re.compile(r'^\s*\[([^\]]+)\]\s*(?:;.*)?$')
 _KEY_RE = re.compile(r'^(\s*)([A-Za-z0-9_]+)(\s*=\s*)([^\s;#]*)(.*)$')
 
 
 def default_iracing_app_ini(telemetry_dir=None):
-    """Locate Documents/iRacing/app.ini, honoring a custom telemetry_dir parent if present."""
+    """Locate Documents/iRacing/app.ini, honoring a custom telemetry_dir parent or candidate dirs."""
     if telemetry_dir:
         candidate = Path(telemetry_dir).expanduser().parent / 'app.ini'
+        if candidate.is_file():
+            return candidate
+    for base in candidate_iracing_dirs():
+        candidate = base / 'app.ini'
         if candidate.is_file():
             return candidate
     return windows_documents_dir() / 'iRacing' / 'app.ini'
@@ -175,3 +180,31 @@ def enable_iracing_auto_log(path=None, telemetry_dir=None):
     result = inspect_iracing_app_ini(ini_path)
     result['updated'] = changed
     return result
+
+
+def enable_all_iracing_auto_logs(telemetry_dir=None):
+    """Enable irsdkAutoLogDisk=1 in every discovered Documents/iRacing/app.ini file."""
+    candidates = [default_iracing_app_ini(telemetry_dir=telemetry_dir)]
+    if telemetry_dir:
+        candidates.append(Path(telemetry_dir).expanduser().parent / 'app.ini')
+    for base in candidate_iracing_dirs():
+        candidates.append(base / 'app.ini')
+
+    seen = set()
+    results = []
+    for raw_path in candidates:
+        p = Path(raw_path).expanduser()
+        try:
+            key = os.path.normcase(str(p.resolve()))
+        except OSError:
+            key = os.path.normcase(str(p))
+        if key in seen or not p.is_file():
+            continue
+        seen.add(key)
+        info = inspect_iracing_app_ini(p)
+        if info.get('exists') and not info.get('ready'):
+            results.append(enable_iracing_auto_log(p))
+        elif info.get('exists'):
+            info['updated'] = False
+            results.append(info)
+    return results

@@ -210,6 +210,8 @@ _SESSION_CONSTANT_ROW_KEYS = frozenset({
     'sectors',
     'shiftLights',
     'originLatLon',
+    'isDiskLoggingEnabled',
+    'isDiskLoggingActive',
 })
 
 
@@ -231,33 +233,45 @@ class IracingSampleMapper:
     _NAMES = (
         'SessionTime', 'SessionNum', 'Lap', 'LapCompleted',
         'LapCurrentLapTime', 'LapLastLapTime', 'LapBestLapTime', 'LapDist', 'LapDistPct',
-        'Speed', 'VelocityX', 'VelocityY', 'YawRate', 'RPM', 'ShiftIndicatorPct', 'Gear', 'Throttle', 'Brake', 'BrakeABSactive', 'Clutch',
+        'Speed', 'VelocityX', 'VelocityY', 'Yaw', 'YawNorth', 'YawRate',
+        'RPM', 'ShiftIndicatorPct', 'Gear', 'Throttle', 'Brake', 'BrakeABSactive', 'Clutch',
         'SteeringWheelAngle', 'SteeringWheelAngleMax',
         'Lat', 'Lon', 'Alt', 'LatAccel', 'LongAccel', 'VertAccel',
         'LFspeed', 'RFspeed', 'LRspeed', 'RRspeed',
         'LFshockDefl', 'RFshockDefl', 'LRshockDefl', 'RRshockDefl',
         'LFtempCM', 'RFtempCM', 'LRtempCM', 'RRtempCM',
+        'LFtempCL', 'LFtempCR', 'RFtempCL', 'RFtempCR', 'LRtempCL', 'LRtempCR', 'RRtempCL', 'RRtempCR',
         'LFtempM', 'RFtempM', 'LRtempM', 'RRtempM',
+        'LFtempL', 'LFtempR', 'RFtempL', 'RFtempR', 'LRtempL', 'LRtempR', 'RRtempL', 'RRtempR',
         'PlayerTrackSurface', 'PlayerCarPosition',
         'PlayerCarMyIncidentCount', 'PlayerCarTeamIncidentCount',
         'IsOnTrack', 'IsOnTrackCar', 'IsReplayPlaying', 'OnPitRoad',
+        'IsDiskLoggingEnabled', 'IsDiskLoggingActive',
     )
 
     def __init__(self, var_headers):
         self.vars = {name: var_headers[name] for name in self._NAMES if name in var_headers}
         self._last_lap = None
         self._lap_start_st = None
+        self._dr_x = 0.0
+        self._dr_z = 0.0
+        self._dr_last_st = None
 
     def reset_lap_tracker(self):
         self._last_lap = None
         self._lap_start_st = None
 
+    def reset_dead_reckoning(self):
+        self._dr_x = 0.0
+        self._dr_z = 0.0
+        self._dr_last_st = None
+
     def _read(self, row_bytes, name):
         header = self.vars.get(name)
         return header.unpack(row_bytes) if header is not None else None
 
-    def _tire_temp(self, row_bytes, primary, fallback):
-        for key in (primary, fallback):
+    def _tire_temp(self, row_bytes, *keys):
+        for key in keys:
             val = _finite_float(self._read(row_bytes, key))
             if val is not None and -40.0 < val < 300.0 and abs(val) > 1e-6:
                 return round(val, 2)
@@ -303,17 +317,52 @@ class IracingSampleMapper:
         raw_lap_time = _finite_float(self._read(row_bytes, 'LapCurrentLapTime'))
         lap_time = self._clean_lap_time(raw_lap_time, lap, session_time, lap_dist_pct)
 
+        raw_surface = self._read(row_bytes, 'PlayerTrackSurface')
+        track_surface = int(raw_surface) if isinstance(raw_surface, int) and not isinstance(raw_surface, bool) else None
+        off_track = track_surface == TRACK_SURFACE_OFF_TRACK if track_surface is not None else False
+
+        is_replay = bool(self._read(row_bytes, 'IsReplayPlaying') or False)
+        is_on_track_val = self._read(row_bytes, 'IsOnTrack')
+        if is_on_track_val is None:
+            is_on_track_val = self._read(row_bytes, 'IsOnTrackCar')
+        if is_on_track_val is None:
+            is_on_track_val = (track_surface is not None and track_surface >= 0)
+        # Filter 1-tick NotInWorld (-1) glitches iRacing emits during tow/reset transitions.
+        in_world = track_surface is None or track_surface >= 0
+        active = bool(is_on_track_val) and not is_replay and in_world
+        on_pit_road = bool(self._read(row_bytes, 'OnPitRoad') or False)
+
+        speed_ms = _finite_float(self._read(row_bytes, 'Speed'), 0.0)
+        speed_kmh = max(0.0, speed_ms * 3.6)
+        vx = _finite_float(self._read(row_bytes, 'VelocityX'))
+        vy = _finite_float(self._read(row_bytes, 'VelocityY'))
+
         lat = _finite_float(self._read(row_bytes, 'Lat'))
         lon = _finite_float(self._read(row_bytes, 'Lon'))
         alt = _finite_float(self._read(row_bytes, 'Alt'), 0.0)
         if is_valid_lat_lon(lat, lon):
             x, z = projector.project(lat, lon)
+            self._dr_last_st = None
         else:
             lat, lon = None, None
-            x, z = 0.0, 0.0
-
-        speed_ms = _finite_float(self._read(row_bytes, 'Speed'), 0.0)
-        speed_kmh = max(0.0, speed_ms * 3.6)
+            yaw = _finite_float(self._read(row_bytes, 'Yaw'))
+            if yaw is None:
+                yaw = _finite_float(self._read(row_bytes, 'YawNorth'))
+            if yaw is not None and (vx is not None or speed_ms > 0.0):
+                if active:
+                    if self._dr_last_st is not None:
+                        dt = session_time - self._dr_last_st
+                        if 0.0 < dt <= 0.5:
+                            v_fwd = vx if vx is not None else speed_ms
+                            v_lat = vy if vy is not None else 0.0
+                            self._dr_x += (v_fwd * math.cos(yaw) - v_lat * math.sin(yaw)) * dt
+                            self._dr_z += (v_fwd * math.sin(yaw) + v_lat * math.cos(yaw)) * dt
+                    self._dr_last_st = session_time
+                else:
+                    self._dr_last_st = None
+                x, z = round(self._dr_x, 3), round(self._dr_z, 3)
+            else:
+                x, z = 0.0, 0.0
 
         rpm = _finite_float(self._read(row_bytes, 'RPM'), 0.0)
         rpm = max(0.0, rpm)
@@ -347,21 +396,20 @@ class IracingSampleMapper:
         accel_y = vert_accel
         accel_z = long_accel
 
-        # Prefer 60 Hz dynamic surface temp (M, live in .ibt); fall back to carcass temp (CM, live in SHM).
+        # Prefer 60 Hz dynamic surface temp (M/L/R, live in .ibt); fall back to carcass temp (CM/CL/CR).
         tire_temps = [
-            self._tire_temp(row_bytes, 'LFtempM', 'LFtempCM'),
-            self._tire_temp(row_bytes, 'RFtempM', 'RFtempCM'),
-            self._tire_temp(row_bytes, 'LRtempM', 'LRtempCM'),
-            self._tire_temp(row_bytes, 'RRtempM', 'RRtempCM'),
+            self._tire_temp(row_bytes, 'LFtempM', 'LFtempL', 'LFtempR', 'LFtempCM', 'LFtempCL', 'LFtempCR'),
+            self._tire_temp(row_bytes, 'RFtempM', 'RFtempL', 'RFtempR', 'RFtempCM', 'RFtempCL', 'RFtempCR'),
+            self._tire_temp(row_bytes, 'LRtempM', 'LRtempL', 'LRtempR', 'LRtempCM', 'LRtempCL', 'LRtempCR'),
+            self._tire_temp(row_bytes, 'RRtempM', 'RRtempL', 'RRtempR', 'RRtempCM', 'RRtempCL', 'RRtempCR'),
         ]
 
-        # Real 60 Hz per-wheel slip from LFspeed..RRspeed + body lateral slip from VelocityY/VelocityX.
+        # Real 60 Hz per-wheel slip from LFspeed..RRspeed + body lateral slip from VelocityY/VelocityX;
+        # falls back to vehicle-dynamics slip estimator when wheel speeds are omitted (e.g. live SHM).
         wheel_speeds = [
             _finite_float(self._read(row_bytes, name))
             for name in ('LFspeed', 'RFspeed', 'LRspeed', 'RRspeed')
         ]
-        vx = _finite_float(self._read(row_bytes, 'VelocityX'))
-        vy = _finite_float(self._read(row_bytes, 'VelocityY'))
         v_ref = abs(vx) if vx is not None else speed_ms
         has_wheel_speeds = all(w is not None for w in wheel_speeds) and (
             any(abs(w) > 1e-4 for w in wheel_speeds) or v_ref < 1.5
@@ -381,6 +429,33 @@ class IracingSampleMapper:
                     # Normalize to VertexLab grip-limit scale (~1.0 = limit: 12% long. slip or ~8 deg slip angle).
                     combined = math.hypot(sr / 0.12, beta / 0.14)
                     tire_slip_combined.append(round(min(combined, 5.0), 3))
+        elif any(val is not None for val in (vx, vy, lat_accel, long_accel)):
+            tire_slip_ratio = [None, None, None, None]
+            if v_ref < 1.5:
+                tire_slip_combined = [0.0, 0.0, 0.0, 0.0]
+            else:
+                yaw_r = _finite_float(self._read(row_bytes, 'YawRate'), 0.0)
+                v_x_safe = max(v_ref, 3.0)
+                vy_val = vy if vy is not None else 0.0
+                delta = (steer_rad / 14.0) if steer_rad is not None else 0.0
+                alpha_f = abs(math.atan2(vy_val + yaw_r * 1.35, v_x_safe) - delta)
+                alpha_r = abs(math.atan2(vy_val - yaw_r * 1.35, v_x_safe))
+                g_lat = abs(lat_accel) / 9.80665 if lat_accel is not None else 0.0
+                g_long = (long_accel / 9.80665) if long_accel is not None else 0.0
+                lat_bias = _clamp((-(lat_accel or 0.0) / 9.80665) * 0.18, -0.25, 0.25)
+                front_base = max(alpha_f / 0.14, math.hypot(g_lat / 1.45, max(0.0, -g_long) / 1.45))
+                rear_base = max(alpha_r / 0.14, math.hypot(g_lat / 1.45, max(0.0, g_long) / 1.15))
+                if abs_active:
+                    front_base = max(front_base, 1.15)
+                tire_slip_combined = [
+                    round(_clamp(v, 0.0, 5.0), 3)
+                    for v in (
+                        front_base * (1.0 - lat_bias),
+                        front_base * (1.0 + lat_bias),
+                        rear_base * (1.0 - lat_bias),
+                        rear_base * (1.0 + lat_bias),
+                    )
+                ]
         else:
             tire_slip_ratio = [None, None, None, None]
             tire_slip_combined = [None, None, None, None]
@@ -394,10 +469,6 @@ class IracingSampleMapper:
         raw_last_lt = _finite_float(self._read(row_bytes, 'LapLastLapTime'))
         lap_last_time = round(raw_last_lt, 6) if (raw_last_lt is not None and raw_last_lt > 0) else None
 
-        raw_surface = self._read(row_bytes, 'PlayerTrackSurface')
-        track_surface = int(raw_surface) if isinstance(raw_surface, int) and not isinstance(raw_surface, bool) else None
-        off_track = track_surface == TRACK_SURFACE_OFF_TRACK if track_surface is not None else False
-
         raw_pos = self._read(row_bytes, 'PlayerCarPosition')
         race_position = max(0, int(raw_pos)) if isinstance(raw_pos, int) and not isinstance(raw_pos, bool) else 0
 
@@ -408,16 +479,10 @@ class IracingSampleMapper:
             else (int(inc_team) if isinstance(inc_team, int) and not isinstance(inc_team, bool) and inc_team >= 0 else None)
         )
 
-        is_replay = bool(self._read(row_bytes, 'IsReplayPlaying') or False)
-        is_on_track_val = self._read(row_bytes, 'IsOnTrack')
-        if is_on_track_val is None:
-            is_on_track_val = self._read(row_bytes, 'IsOnTrackCar')
-        if is_on_track_val is None:
-            is_on_track_val = (track_surface is not None and track_surface >= 0)
-        # Filter 1-tick NotInWorld (-1) glitches iRacing emits during tow/reset transitions.
-        in_world = track_surface is None or track_surface >= 0
-        active = bool(is_on_track_val) and not is_replay and in_world
-        on_pit_road = bool(self._read(row_bytes, 'OnPitRoad') or False)
+        raw_disk_en = self._read(row_bytes, 'IsDiskLoggingEnabled')
+        raw_disk_act = self._read(row_bytes, 'IsDiskLoggingActive')
+        disk_logging_enabled = bool(raw_disk_en) if raw_disk_en is not None else None
+        disk_logging_active = bool(raw_disk_act) if raw_disk_act is not None else None
 
         sessions_map = session_info.get('sessions') or {}
         current_sub = sessions_map.get(session_num) or {}
@@ -481,6 +546,8 @@ class IracingSampleMapper:
             'offTrack': off_track,
             'incidents': incidents,
             'originLatLon': projector.origin,
+            'isDiskLoggingEnabled': disk_logging_enabled,
+            'isDiskLoggingActive': disk_logging_active,
         }
         if abs_active is not None:
             row['absActive'] = abs_active

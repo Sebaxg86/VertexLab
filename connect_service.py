@@ -9,7 +9,12 @@ from pathlib import Path
 from connect_config import ConnectConfig, protect_password
 from edition import CENTER, current_edition
 from server import Runtime
-from sims.iracing_ini import default_iracing_app_ini, enable_iracing_auto_log, inspect_iracing_app_ini
+from sims.iracing_ini import (
+    default_iracing_app_ini,
+    enable_all_iracing_auto_logs,
+    enable_iracing_auto_log,
+    inspect_iracing_app_ini,
+)
 from sims.schema import SIM_FH6, SIM_IRACING
 
 
@@ -55,6 +60,26 @@ class ConnectRuntime(Runtime):
         super()._on_session_finished(meta)
         if self.hub_sync:
             self.hub_sync.enqueue_session(meta)
+
+    def _ensure_center_iracing_ini(self):
+        if self.edition != CENTER:
+            return
+        try:
+            tel_dir = self.config.values.get('iracingTelemetryDir') or None
+            results = enable_all_iracing_auto_logs(telemetry_dir=tel_dir)
+            self._ini_cache = None
+            updated_paths = [r.get('path') for r in results if r.get('updated')]
+            if updated_paths:
+                logging.info('Enabled irsdkAutoLogDisk=1 in iRacing app.ini for Center rig: %s', updated_paths)
+        except Exception as err:
+            logging.warning('Could not auto-enable iRacing disk telemetry: %r', err)
+
+    def ingest_disconnect(self, sim_id, wall=None):
+        super().ingest_disconnect(sim_id, wall)
+        if sim_id == SIM_IRACING and self.edition == CENTER:
+            timer = threading.Timer(2.0, self._ensure_center_iracing_ini)
+            timer.daemon = True
+            timer.start()
 
     def _sync_obs_scenes(self):
         obs = self.recorder.obs
@@ -119,15 +144,7 @@ class ConnectRuntime(Runtime):
         if self.hub_sync:
             self.hub_sync.start()
         if self.edition == CENTER:
-            try:
-                tel_dir = self.config.values.get('iracingTelemetryDir') or None
-                ini_info = inspect_iracing_app_ini(telemetry_dir=tel_dir)
-                if ini_info.get('exists') and not ini_info.get('ready'):
-                    enable_iracing_auto_log(telemetry_dir=tel_dir)
-                    self._ini_cache = None
-                    logging.info('Enabled irsdkAutoLogDisk=1 in iRacing app.ini for Center rig')
-            except Exception as err:
-                logging.warning('Could not auto-enable iRacing disk telemetry: %r', err)
+            self._ensure_center_iracing_ini()
 
     def watch_obs(self):
         while not self.monitor_stop.wait(2):
@@ -276,10 +293,14 @@ class ConnectRuntime(Runtime):
                         raise ValueError('Valor inválido para reconciliación .ibt')
                     changes['reconcileIbt'] = body['reconcileIbt']
                     self.adapters[SIM_IRACING].reconcile_ibt = body['reconcileIbt']
+                    if self.iracing_source is not None:
+                        self.iracing_source.auto_start_disk_telemetry = body['reconcileIbt']
                 for key, attr in (('iracingTelemetryDir', 'telemetry_dir'), ('iracingReplayDir', 'replay_dir')):
                     if key in body:
                         raw_dir = str(body.get(key) or '').strip()
                         changes[key] = raw_dir
+                        if key == 'iracingTelemetryDir':
+                            self.adapters[SIM_IRACING]._custom_telemetry_dir = bool(raw_dir)
                         if raw_dir:
                             setattr(self.adapters[SIM_IRACING], attr, Path(raw_dir).expanduser())
                         self._ini_cache = None

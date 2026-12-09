@@ -1,6 +1,7 @@
 """iRacing Shared Memory (IRSDK, 60 Hz) reader and passive background TelemetrySource."""
 import ctypes
 from ctypes import wintypes
+import logging
 import os
 import struct
 import threading
@@ -17,11 +18,43 @@ from sims.schema import GeoProjector, SIM_IRACING
 
 IRSDK_MEMMAP_NAME = 'Local\\IRSDKMemMapFileName'
 IRSDK_DATA_VALID_EVENT = 'Local\\IRSDKDataValidEvent'
+IRSDK_BROADCAST_MSG_NAME = 'IRSDK_BROADCASTMSG'
+IRSDK_BROADCAST_TELEM_COMMAND = 10
+IRSDK_TELEM_CMD_STOP = 0
+IRSDK_TELEM_CMD_START = 1
+IRSDK_TELEM_CMD_RESTART = 2
+
+_BROADCAST_HWND = 0xFFFF
+_BROADCAST_MSG_ID = None
+_USER32 = None
 
 _FILE_MAP_READ = 0x0004
 _SYNCHRONIZE = 0x00100000
 _WAIT_OBJECT_0 = 0x00000000
 _TICK_STRUCT = struct.Struct('<i')
+
+
+def broadcast_telem_command(mode):
+    """Send IRSDK_BROADCASTMSG irsdk_BroadcastTelemCommand to iRacing on Windows."""
+    if os.name != 'nt':
+        return False
+    global _USER32, _BROADCAST_MSG_ID
+    try:
+        if _USER32 is None:
+            u32 = ctypes.WinDLL('user32', use_last_error=True)
+            u32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+            u32.RegisterWindowMessageW.restype = wintypes.UINT
+            u32.SendNotifyMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            u32.SendNotifyMessageW.restype = wintypes.BOOL
+            _USER32 = u32
+        if not _BROADCAST_MSG_ID:
+            _BROADCAST_MSG_ID = int(_USER32.RegisterWindowMessageW(IRSDK_BROADCAST_MSG_NAME) or 0)
+        if not _BROADCAST_MSG_ID:
+            return False
+        wparam = IRSDK_BROADCAST_TELEM_COMMAND | (int(mode) << 16)
+        return bool(_USER32.SendNotifyMessageW(_BROADCAST_HWND, _BROADCAST_MSG_ID, wparam, 0))
+    except Exception:
+        return False
 
 
 class _MemoryBasicInformation(ctypes.Structure):
@@ -189,6 +222,8 @@ class IracingShmReader:
         self.header = None
         self.var_headers = {}
         self.session_info = {}
+        if self._mapper is not None:
+            self._mapper.reset_dead_reckoning()
         self._mapper = None
         self._last_session_info_update = None
         self._last_var_signature = None
@@ -248,6 +283,8 @@ class IracingShmReader:
             )
             if self._last_session_key is not None and session_key != self._last_session_key:
                 self._projector.reset()
+                if self._mapper is not None:
+                    self._mapper.reset_dead_reckoning()
             self._last_session_key = session_key
 
         best_idx = max(range(len(header.var_bufs)), key=lambda idx: header.var_bufs[idx].tick_count)
@@ -291,6 +328,8 @@ class IracingShmSource:
         backend=None,
         idle_poll=1.0,
         active_wait=0.02,
+        auto_start_disk_telemetry=True,
+        telem_broadcaster=None,
     ):
         self.on_row = on_row
         self.on_disconnect = on_disconnect
@@ -298,9 +337,20 @@ class IracingShmSource:
         self.reader = IracingShmReader(backend=backend)
         self.idle_poll = max(0.01, float(idle_poll))
         self.active_wait = max(0.002, float(active_wait))
+        self.auto_start_disk_telemetry = bool(auto_start_disk_telemetry)
+        self._telem_broadcaster = telem_broadcaster or broadcast_telem_command
+        self._last_disk_cmd_monotonic = None
         self._stop = threading.Event()
         self._thread = None
         self.error = None
+
+    def flush_disk_telemetry(self):
+        """Ask iRacing to close/flush the current .ibt file and roll to a new one."""
+        if not self.reader.connected:
+            return False
+        sent = bool(self._telem_broadcaster(IRSDK_TELEM_CMD_RESTART))
+        logging.info('IRSDK disk telemetry restart/flush broadcast (sent=%s)', sent)
+        return sent
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -323,9 +373,24 @@ class IracingShmSource:
 
             if event == 'row' and row is not None:
                 self.error = None
+                if self.auto_start_disk_telemetry:
+                    disk_enabled = row.get('isDiskLoggingEnabled')
+                    disk_active = row.get('isDiskLoggingActive')
+                    if (disk_enabled is False) or (bool(row.get('active')) and disk_active is False):
+                        now = time.monotonic()
+                        if self._last_disk_cmd_monotonic is None or (now - self._last_disk_cmd_monotonic) >= 3.0:
+                            sent = bool(self._telem_broadcaster(IRSDK_TELEM_CMD_START))
+                            self._last_disk_cmd_monotonic = now
+                            logging.info(
+                                'IRSDK disk telemetry auto-start broadcast (enabled=%s, active=%s, sent=%s)',
+                                disk_enabled,
+                                disk_active,
+                                sent,
+                            )
                 self.on_row(row, time.monotonic())
                 self.reader.backend.wait_data(self.active_wait)
             elif event == 'disconnected':
+                self._last_disk_cmd_monotonic = None
                 if self.on_disconnect:
                     self.on_disconnect(time.monotonic())
                 self._stop.wait(self.idle_poll)

@@ -14,7 +14,13 @@ from game_presence import GamePresence
 from recorder import Recorder
 from server import Runtime
 from sims.iracing import IracingAdapter
-from sims.iracing_shm import BytesIracingMemory, IracingShmReader
+from sims.iracing_shm import (
+    BytesIracingMemory,
+    IRSDK_TELEM_CMD_RESTART,
+    IRSDK_TELEM_CMD_START,
+    IracingShmReader,
+    IracingShmSource,
+)
 from sims.schema import SIM_FH6, SIM_IRACING, TRACK_SURFACE_ON_TRACK
 from test_connect import CompanionOBS
 from test_racelab import FakeOBS, packet as fh6_packet
@@ -309,6 +315,109 @@ class IracingShmAndLifecycleTests(unittest.TestCase):
                 self.assertFalse(status['forzaConnected'])
             finally:
                 rt.close()
+
+    def test_shm_source_auto_starts_disk_telemetry_and_flushes(self):
+        buf, layout = self.builder.build_shm(
+            {
+                **self._sample(10.0, on_track=True, speed=35.0),
+                'IsDiskLoggingEnabled': False,
+                'IsDiskLoggingActive': False,
+            },
+            tick=1,
+        )
+        backend = BytesIracingMemory(buf)
+        cmds = []
+        rows = []
+        source = IracingShmSource(
+            on_row=lambda r, _w: rows.append(r),
+            backend=backend,
+            idle_poll=0.01,
+            active_wait=0.01,
+            auto_start_disk_telemetry=True,
+            telem_broadcaster=lambda mode: cmds.append(mode) or True,
+        )
+        source.start()
+        try:
+            deadline = time.monotonic() + 2.0
+            while not cmds and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(cmds, [IRSDK_TELEM_CMD_START])
+
+            # Subsequent 60 Hz ticks within throttle window (< 3s) must NOT spam START
+            self.builder.update_shm(
+                backend.buffer,
+                layout,
+                {
+                    **self._sample(10.05, on_track=True, speed=36.0),
+                    'IsDiskLoggingEnabled': False,
+                    'IsDiskLoggingActive': False,
+                },
+                tick=2,
+            )
+            deadline = time.monotonic() + 2.0
+            while len(rows) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(cmds, [IRSDK_TELEM_CMD_START])
+
+            # Explicit flush sends RESTART command to roll/flush current .ibt file
+            self.assertTrue(source.flush_disk_telemetry())
+            self.assertEqual(cmds, [IRSDK_TELEM_CMD_START, IRSDK_TELEM_CMD_RESTART])
+        finally:
+            source.stop()
+
+    def test_dead_reckoning_gps_and_body_dynamics_slip_fallbacks(self):
+        # 1. Missing Lat/Lon + missing LFspeed..RRspeed -> dead reckoning (x, z) and body-dynamics slip
+        s0 = {
+            **self._sample(10.0, on_track=True, speed=30.0),
+            'Lat': 0.0,
+            'Lon': 0.0,
+            'VelocityX': 30.0,
+            'VelocityY': 0.8,
+            'Yaw': 0.0,
+            'YawRate': 0.4,
+            'LatAccel': 9.80665,
+            'LongAccel': -2.5,
+            'SteeringWheelAngle': 0.25,
+        }
+        buf, layout = self.builder.build_shm(s0, tick=1)
+        backend = BytesIracingMemory(buf)
+        reader = IracingShmReader(backend=backend)
+        ev, r0 = reader.poll()
+        self.assertEqual(ev, 'row')
+        self.assertIsNone(r0['lat'])
+        self.assertIsNone(r0['lon'])
+        self.assertEqual((r0['x'], r0['z']), (0.0, 0.0))
+        self.assertTrue(all(isinstance(v, float) and v >= 0.0 for v in r0['tireSlipCombined']))
+
+        for step in range(1, 5):
+            yaw = step * 0.2
+            s_next = {
+                **s0,
+                'SessionTime': 10.0 + step * 0.2,
+                'Yaw': yaw,
+            }
+            self.builder.update_shm(backend.buffer, layout, s_next, tick=step + 1)
+            _, rk = reader.poll()
+        self.assertNotEqual((rk['x'], rk['z']), (0.0, 0.0))
+        self.assertGreater(abs(rk['x']), 5.0)
+        self.assertGreater(abs(rk['z']), 1.0)
+
+        # 2. Exact WGS-84 GPS + wheel speeds take priority when provided
+        s_exact = {
+            **self._sample(11.0, on_track=True, speed=40.0, angle=0.6),
+            'VelocityX': 40.0,
+            'VelocityY': 1.0,
+            'LFspeed': 35.0,
+            'RFspeed': 40.0,
+            'LRspeed': 42.0,
+            'RRspeed': 40.0,
+        }
+        self.builder.update_shm(backend.buffer, layout, s_exact, tick=10)
+        _, r_exact = reader.poll()
+        self.assertIsNotNone(r_exact['lat'])
+        self.assertIsNotNone(r_exact['lon'])
+        self.assertIsNotNone(r_exact['tireSlipRatio'][0])
+        self.assertLess(r_exact['tireSlipRatio'][0], -0.1)
 
 
 if __name__ == '__main__':

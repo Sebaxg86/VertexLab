@@ -45,7 +45,54 @@ def windows_documents_dir():
     return Path.home() / 'Documents'
 
 
+def _dedupe_paths(paths):
+    seen = set()
+    unique = []
+    for raw in paths:
+        if raw is None:
+            continue
+        p = Path(raw).expanduser()
+        try:
+            key = os.path.normcase(str(p.resolve()))
+        except OSError:
+            key = os.path.normcase(str(p))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(p)
+    return unique
+
+
+def candidate_iracing_dirs():
+    """Return deduplicated candidate iRacing Documents folders (Known Folder, local, OneDrive)."""
+    return _dedupe_paths([
+        windows_documents_dir() / 'iRacing',
+        Path.home() / 'Documents' / 'iRacing',
+        Path.home() / 'OneDrive' / 'Documents' / 'iRacing',
+    ])
+
+
+def candidate_iracing_telemetry_dirs(configured_dir=None):
+    """Return deduplicated candidate iRacing telemetry directories."""
+    raw = [Path(configured_dir).expanduser()] if configured_dir else []
+    raw.extend(d / 'telemetry' for d in candidate_iracing_dirs())
+    return _dedupe_paths(raw)
+
+
 def default_iracing_telemetry_dir():
+    candidates = candidate_iracing_telemetry_dirs()
+    for path in candidates:
+        try:
+            if path.is_dir() and next(path.glob('*.ibt'), None) is not None:
+                return path
+        except OSError:
+            continue
+    for path in candidates:
+        try:
+            if path.is_dir():
+                return path
+        except OSError:
+            continue
     return windows_documents_dir() / 'iRacing' / 'telemetry'
 
 
