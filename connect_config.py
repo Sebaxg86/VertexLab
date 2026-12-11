@@ -59,12 +59,15 @@ class ConnectConfig:
                            iracingReplayDir='', reconcileIbt=True,
                            obsSceneIracing='', obsSceneFh6='',
                            obsStreamingPresetVersion='',
+                           launchWithWindows=False, autoLaunchObs=False, obsExecutablePath='',
                            hubEnabled=False, hubUrl='',
                            hubTokenSecret='', hubDeleteLocalVideoAfterUpload=False)
+        self.saved_keys = set()
         if self.path.exists():
             saved = json.loads(self.path.read_text(encoding='utf-8'))
             if saved.get('version') != 1:
                 raise ValueError('Configuración de VertexConnect no compatible')
+            self.saved_keys = set(saved.keys())
             self.values.update({k: v for k, v in saved.items() if k in self.values})
             if 'simSource' not in saved and saved.get('complete'):
                 # Existing pre-multi-sim installations were Forza Horizon 6 setups.

@@ -16,6 +16,12 @@ from sims.iracing_ini import (
     inspect_iracing_app_ini,
 )
 from sims.schema import SIM_FH6, SIM_IRACING
+from win_autostart import (
+    find_obs_executable,
+    is_startup_enabled,
+    launch_obs_background,
+    set_startup_enabled,
+)
 
 CENTER_OBS_STREAMING_PRESET = '720p30-v1'
 
@@ -33,6 +39,8 @@ class ConnectRuntime(Runtime):
         self.monitor_stop = threading.Event()
         self.monitor_thread = None
         self._ini_cache = None
+        self._last_obs_reconnect_at = 0.0
+        self._last_obs_launch_at = 0.0
         iracing_config = dict(
             telemetryDir=config.values.get('iracingTelemetryDir') or None,
             replayDir=config.values.get('iracingReplayDir') or None,
@@ -49,6 +57,10 @@ class ConnectRuntime(Runtime):
         self.recorder.mode = 'idle'
         self._sync_obs_scenes()
         self.edition = current_edition()
+        if self.edition == CENTER and 'autoLaunchObs' not in getattr(self.config, 'saved_keys', set()):
+            self.config.values['autoLaunchObs'] = True
+            if self.config.path.exists():
+                self.config.save(autoLaunchObs=True)
         self.hub_sync = None
         if self.edition == CENTER:
             from center_hub import CenterHubSync
@@ -152,16 +164,41 @@ class ConnectRuntime(Runtime):
         udp_ok = sim_source == SIM_IRACING or not self.live['udpError']
         return self.config.values['complete'] and udp_ok and (self.config.values['telemetryOnly'] or (obs.enabled and obs.ws is not None))
 
+    def _try_launch_obs_background(self):
+        if not self.config.values.get('autoLaunchObs'):
+            return None
+        now = time.monotonic()
+        if self._last_obs_launch_at and (now - self._last_obs_launch_at) < 45.0:
+            return None
+        self._last_obs_launch_at = now
+        try:
+            res = launch_obs_background(self.config.values.get('obsExecutablePath', ''))
+            if res.get('launched'):
+                logging.info('Launched OBS silently in background: %s', res.get('path'))
+            return res
+        except Exception as err:
+            logging.warning('Could not launch OBS in background: %r', err)
+            return None
+
+    def _connect_saved_obs(self, allow_launch=False):
+        obs = self.recorder.obs
+        try:
+            obs.connect(self.config.values['obsPort'], self.config.password())
+            self.recorder.recover_obs_recording()
+            self._maybe_apply_center_obs_preset()
+            self._refresh_obs_setup()
+            self.setup_error = None
+            return True
+        except ValueError as error:
+            self.setup_error = str(error)
+            if allow_launch:
+                self._try_launch_obs_background()
+            return False
+
     def restore(self):
         self._sync_obs_scenes()
         if self.config.values['complete'] and not self.config.values['telemetryOnly']:
-            try:
-                self.recorder.obs.connect(self.config.values['obsPort'], self.config.password())
-                self.recorder.recover_obs_recording()
-                self._maybe_apply_center_obs_preset()
-                self._refresh_obs_setup()
-            except ValueError as error:
-                self.setup_error = str(error)
+            self._connect_saved_obs(allow_launch=True)
         self.recorder.auto = self.ready() and self.config.values['auto']
         self.recorder.mode = 'armed' if self.recorder.auto else 'idle'
         sim_source = self.config.values.get('simSource', SIM_IRACING)
@@ -199,6 +236,19 @@ class ConnectRuntime(Runtime):
                                 if self.recorder.error and 'OBS ya graba' in self.recorder.error:
                                     self.recorder.error = None
                                     obs.error = None
+                elif (
+                    obs.ws is None
+                    and self.config.values.get('complete')
+                    and not self.config.values.get('telemetryOnly')
+                    and not self.recorder.meta
+                    and not obs.owned
+                ):
+                    now = time.monotonic()
+                    if not self._last_obs_reconnect_at or (now - self._last_obs_reconnect_at) >= 6.0:
+                        self._last_obs_reconnect_at = now
+                        if self._connect_saved_obs(allow_launch=True):
+                            self.recorder.auto = self.ready() and self.config.values['auto']
+                            self.recorder.mode = 'armed' if self.recorder.auto else 'idle'
             finally:
                 self.lock.release()
 
@@ -226,7 +276,10 @@ class ConnectRuntime(Runtime):
                                  udpHost='127.0.0.1', udpPort=self.udp_port,
                                  obsPort=self.config.values['obsPort'], telemetryOnly=self.config.values['telemetryOnly'],
                                  dataPath=str(self.data), auto=self.config.values['auto'], error=self.setup_error,
-                                 edition=self.edition)
+                                 edition=self.edition,
+                                 launchWithWindows=is_startup_enabled(self.edition) or bool(self.config.values.get('launchWithWindows')),
+                                 autoLaunchObs=bool(self.config.values.get('autoLaunchObs')),
+                                 obsExecutablePath=str(find_obs_executable(self.config.values.get('obsExecutablePath', '')) or ''))
         if self.hub_sync:
             result['connect']['hub'] = self.hub_sync.state()
         return result
@@ -503,6 +556,26 @@ class ConnectRuntime(Runtime):
                 self.setup_error = None
                 r.auto = self.ready() and self.config.values['auto']
                 r.mode = 'armed' if r.auto else 'idle'
+            elif name == 'connect/startup':
+                changes = {}
+                if 'launchWithWindows' in body:
+                    want_win = bool(body.get('launchWithWindows'))
+                    set_startup_enabled(self.edition, want_win)
+                    changes['launchWithWindows'] = want_win
+                if 'autoLaunchObs' in body:
+                    changes['autoLaunchObs'] = bool(body.get('autoLaunchObs'))
+                if 'obsExecutablePath' in body:
+                    changes['obsExecutablePath'] = str(body.get('obsExecutablePath') or '').strip()
+                if changes:
+                    self.config.save(**changes)
+                if (
+                    self.config.values.get('autoLaunchObs')
+                    and not self.config.values.get('telemetryOnly')
+                    and r.obs.ws is None
+                ):
+                    self._last_obs_launch_at = 0.0
+                    self._try_launch_obs_background()
+                return {'ok': True}
             elif name == 'connect/complete':
                 if not (self.forza_confirmed or self.iracing_confirmed or self.config.values['complete']):
                     raise ValueError('Primero confirma la conexión con tu simulador')

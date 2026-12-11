@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import shutil
 
+from win_autostart import remove_startup_entry
+
 PREFERENCES = ('connect.json', 'connect.tmp', 'window.json', 'window.tmp', 'settings.json', 'connect.log', 'obs-owned.json', 'obs-owned.tmp')
 MEDIA = {'.jsonl', '.vrtx', '.mp4', '.mkv', '.mov', '.webm', '.m4v', '.avi'}
 
@@ -54,6 +56,8 @@ def clean_preferences(root):
 
 def main():
     try:
+        remove_startup_entry('center')
+        remove_startup_entry('personal')
         clean_preferences(Path(os.environ['LOCALAPPDATA']) / 'VertexLab')
         return 0
     except (OSError, ValueError, KeyError):

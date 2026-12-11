@@ -224,8 +224,11 @@ button:disabled,input:disabled{cursor:not-allowed;opacity:.5}
 #storage-settings{padding:0}
 #storage-settings .hint{margin:4px 0 0;font-size:10px!important}
 #capture-options{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:10px}
-#capture-options .choice{margin:0;flex:1;min-height:35px;white-space:nowrap;border:0;background:none;padding:0}
+#capture-options .choice{margin:0;flex:0 1 auto;min-height:24px;white-space:nowrap;border:0;background:none;padding:0}
+.capture-toggles{display:flex;flex-direction:column;gap:4px;min-width:0}
 .auto-record-option{display:flex;align-items:center;gap:6px;min-width:0}
+.startup-toggles{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;min-width:0}
+.startup-toggles .choice span{font-size:11.5px;color:#bcaab7}
 #capture-options .primary{width:195px;flex-shrink:0}
 .notice{padding:6px 10px;font-size:11.5px;line-height:1.25;background:#381721;border:1px solid #91334a;color:#ffb8cc;max-height:42px;overflow:hidden;flex-shrink:0}
 

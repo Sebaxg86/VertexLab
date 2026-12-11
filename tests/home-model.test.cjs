@@ -127,3 +127,48 @@ test('library paging reports availableSims and filters by simulator only when re
  assert.equal(onlyFh.total,2);
  assert.deepEqual(onlyFh.items.map(i=>i.id),['d','b']);
 });
+
+test('groupLibrarySessions groups reservation stints and attaches pre-race Practice to Qualy+Race event',()=>{
+ const {groupLibrarySessions}=require('../public/home-model.js');
+ const stints=[
+  // Sebastián race session: Practice had different SubSessionId (practice server) 90s before Lone Qualify + Race
+  {
+   id:'p1',sim:'iracing',sessionType:'Practice',carName:'Mazda MX-5 Cup',carId:67,
+   trackName:'Charlotte Motor Speedway',trackConfig:'2025 Roval',trackId:554,
+   iracingSubSessionId:90689725,reservationId:'res-seb',simulatorName:'Simulador 2',visitDurationMinutes:30,
+   visitStartsAt:'2026-12-10T02:23:21Z',created:1000,ended:1389,duration:389,lapCount:4,stintNumber:1
+  },
+  {
+   id:'q1',sim:'iracing',sessionType:'Lone Qualify',carName:'Mazda MX-5 Cup',carId:67,
+   trackName:'Charlotte Motor Speedway',trackConfig:'2025 Roval',trackId:554,
+   iracingSubSessionId:90689923,reservationId:'res-seb',simulatorName:'Simulador 2',visitDurationMinutes:30,
+   visitStartsAt:'2026-12-10T02:23:21Z',created:1500,ended:1845,duration:345,lapCount:4,stintNumber:2
+  },
+  {
+   id:'r1',sim:'iracing',sessionType:'Race',carName:'Mazda MX-5 Cup',carId:67,
+   trackName:'Charlotte Motor Speedway',trackConfig:'2025 Roval',trackId:554,
+   iracingSubSessionId:90689923,reservationId:'res-seb',simulatorName:'Simulador 2',visitDurationMinutes:30,
+   visitStartsAt:'2026-12-10T02:23:21Z',created:1855,ended:2624,duration:769,lapCount:7,stintNumber:3
+  },
+  // Earlier testing session (stays a normal stint inside its session group)
+  {
+   id:'t1',sim:'iracing',sessionType:'Offline Testing',carName:'Ligier JS P320',carId:165,
+   trackName:'Circuit de Spa-Francorchamps',trackConfig:'Grand Prix',trackId:523,
+   iracingSubSessionId:111111,reservationId:'res-luis',simulatorName:'Simulador 1',visitDurationMinutes:30,
+   visitStartsAt:'2026-12-10T01:22:30Z',created:500,ended:922,duration:422,lapCount:3,stintNumber:1
+  }
+ ];
+
+ const groups=groupLibrarySessions(stints);
+ assert.equal(groups.length,2);
+ assert.equal(groups[0].reservationId,'res-seb');
+ assert.equal(groups[0].hasRaceEvent,true);
+ assert.equal(groups[0].entries.length,1);
+ assert.equal(groups[0].entries[0].kind,'race_event');
+ assert.deepEqual(groups[0].entries[0].phases.map(p=>p.phase),['practice','qualify','race']);
+ assert.deepEqual(groups[0].entries[0].phases.map(p=>p.item.id),['p1','q1','r1']);
+
+ assert.equal(groups[1].reservationId,'res-luis');
+ assert.equal(groups[1].hasRaceEvent,false);
+ assert.equal(groups[1].entries[0].kind,'stint');
+});

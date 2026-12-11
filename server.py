@@ -217,6 +217,7 @@ class Runtime:
             return sessions
         keys = ('id', 'name', 'sim', 'carName', 'carOrdinal', 'carId', 'carClass', 'carPI',
                 'trackId', 'trackName', 'trackConfig', 'sessionType', 'telemetrySource',
+                'iracingSessionId', 'iracingSubSessionId', 'iracingSessionNum',
                 'incidents', 'replays', 'created', 'ended', 'duration', 'version',
                 'featured', 'brand', 'preview')
         local_by_id = {meta['id']: meta for meta in sessions}

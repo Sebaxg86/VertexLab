@@ -1136,3 +1136,269 @@ body:not(.live-view) .app-header .session-heading #session-info {
     gap: 5px;
   }
 }
+
+/* Grouped session cards & race event blocks inside VertexLab Garage. */
+.home-session-group {
+  border: 1px solid #352731;
+  border-left: 3px solid #ff455d;
+  border-radius: 3px;
+  background: linear-gradient(155deg, #16121aee, #0d0b10f2);
+  margin-bottom: 12px;
+  overflow: hidden;
+  transition: border-color .18s, box-shadow .18s;
+}
+.home-session-group.has-race {
+  border-left-color: #f59e0b;
+}
+.home-session-group:hover {
+  border-color: #5a3a4b;
+}
+.home-group-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 16px;
+  background: transparent;
+  border: 0;
+  color: #f5ecf2;
+  text-align: left;
+  cursor: pointer;
+}
+.home-group-header:hover {
+  background: #ffffff06;
+}
+.home-group-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.home-group-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.home-group-when {
+  font-family: RaceNumbers, 'Segoe UI', sans-serif;
+  font-size: 12px;
+  letter-spacing: .6px;
+  color: #baa6b5;
+  text-transform: uppercase;
+}
+.home-group-pill.is-race {
+  padding: 2px 7px;
+  border: 1px solid #f59e0b66;
+  border-radius: 2px;
+  background: #33220f;
+  color: #fde68a;
+  font-family: RaceNumbers, sans-serif;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+.home-group-title {
+  font-family: RaceNumbers, 'Segoe UI', sans-serif;
+  font-size: 17px;
+  line-height: 1.2;
+  color: #fff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-group-sub {
+  font-size: 12.5px;
+  color: #ad9aa8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-group-aside {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.home-group-counts {
+  font-family: RaceNumbers, sans-serif;
+  font-size: 12.5px;
+  color: #cbb8c4;
+  white-space: nowrap;
+}
+.home-group-caret {
+  font-size: 14px;
+  color: #bba5b4;
+  transition: transform .18s ease;
+}
+.home-session-group.is-expanded .home-group-caret {
+  transform: rotate(180deg);
+}
+.home-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 12px 12px;
+  border-top: 1px solid #2b2028;
+  background: #09080cb0;
+}
+.home-group-body[hidden] {
+  display: none !important;
+}
+.home-group-stint .home-session-row {
+  border-radius: 2px;
+  border: 1px solid #2e232c;
+  background: #121017;
+}
+.home-race-event {
+  margin-top: 8px;
+  border: 1px solid #593b25;
+  border-left: 3px solid #f59e0b;
+  border-radius: 2px;
+  background: linear-gradient(150deg, #1b1613, #110f14 70%);
+  padding: 10px 12px;
+}
+.home-race-event-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 9px;
+}
+.home-race-badge {
+  padding: 2px 7px;
+  border: 1px solid #f59e0b66;
+  border-radius: 2px;
+  background: #33220f;
+  color: #fde68a;
+  font-family: RaceNumbers, sans-serif;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+.home-race-event-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.home-race-event-copy strong {
+  font-size: 14px;
+  color: #fff;
+}
+.home-race-event-copy small {
+  font-size: 12px;
+  color: #baa7b4;
+}
+.home-race-seq {
+  font-family: RaceNumbers, sans-serif;
+  font-size: 11px;
+  letter-spacing: .5px;
+  color: #e6c690;
+}
+.home-race-phases {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.home-race-phase-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 1px solid #2f2530;
+  border-left: 3px solid #38bdf8;
+  border-radius: 2px;
+  background: #0e0d13;
+}
+.home-race-phase-item.is-qualify {
+  border-left-color: #f59e0b;
+}
+.home-race-phase-item.is-race {
+  border-left-color: #ff455d;
+}
+.home-race-phase-item.export-selected {
+  background: linear-gradient(90deg, #ff394f20, #ff394f06);
+}
+.home-phase-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 6px;
+  border: 0;
+  background: transparent;
+  color: #f5ecf2;
+  cursor: pointer;
+  text-align: left;
+}
+.home-phase-btn:hover {
+  color: #fff;
+}
+.home-phase-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.home-phase-pill {
+  padding: 2px 7px;
+  border-radius: 2px;
+  font-family: RaceNumbers, sans-serif;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .8px;
+  text-transform: uppercase;
+  border: 1px solid #38bdf84d;
+  background: #102331;
+  color: #8bdcff;
+}
+.home-phase-pill.is-qualify {
+  border-color: #f59e0b55;
+  background: #2b2010;
+  color: #fcd34d;
+}
+.home-phase-pill.is-race {
+  border-color: #ff455d66;
+  background: #351621;
+  color: #ffbfc5;
+}
+.home-phase-meta {
+  font-size: 12.5px;
+  color: #b7a4b2;
+  white-space: nowrap;
+}
+.home-phase-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.home-phase-best {
+  font-family: RaceNumbers, Consolas, monospace;
+  font-size: 13.5px;
+  color: #7cf3c2;
+}
+.home-phase-open {
+  font-family: RaceNumbers, sans-serif;
+  font-size: 12px;
+  color: #ff8e9c;
+}
+@media (max-width: 600px) {
+  .home-group-header {
+    padding: 11px 12px;
+  }
+  .home-group-title {
+    font-size: 15px;
+  }
+  .home-race-seq {
+    display: none;
+  }
+  .home-phase-open {
+    display: none;
+  }
+}

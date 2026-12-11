@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.3.8"
+  #define AppVersion "0.3.9"
 #endif
 [Setup]
 AppId={{8D64E91B-4C2A-4D7E-A285-91B3F72C0E41}
@@ -52,7 +52,7 @@ Type: files; Name: "{autodesktop}\VertexConnect Center.lnk"
 
 [Code]
 var
-  DesktopShortcut, StartConnect: TNewCheckBox;
+  DesktopShortcut, AutoStartWindows, StartConnect: TNewCheckBox;
 
 procedure AddArtPanel(Page: TNewNotebookPage; Artwork: String);
 var
@@ -91,12 +91,17 @@ begin
   WizardForm.FinishedLabel.SetBounds(TextLeft, ScaleY(116), TextWidth, ScaleY(106));
   DesktopShortcut := TNewCheckBox.Create(WizardForm);
   DesktopShortcut.Parent := WizardForm.FinishedPage;
-  DesktopShortcut.SetBounds(TextLeft, ScaleY(242), TextWidth, ScaleY(36));
+  DesktopShortcut.SetBounds(TextLeft, ScaleY(224), TextWidth, ScaleY(28));
   DesktopShortcut.Caption := 'Crear acceso directo en el escritorio';
   DesktopShortcut.Checked := True;
+  AutoStartWindows := TNewCheckBox.Create(WizardForm);
+  AutoStartWindows.Parent := WizardForm.FinishedPage;
+  AutoStartWindows.SetBounds(TextLeft, ScaleY(256), TextWidth, ScaleY(28));
+  AutoStartWindows.Caption := 'Iniciar automáticamente al encender Windows';
+  AutoStartWindows.Checked := True;
   StartConnect := TNewCheckBox.Create(WizardForm);
   StartConnect.Parent := WizardForm.FinishedPage;
-  StartConnect.SetBounds(TextLeft, ScaleY(282), TextWidth, ScaleY(36));
+  StartConnect.SetBounds(TextLeft, ScaleY(288), TextWidth, ScaleY(28));
   StartConnect.Caption := 'Iniciar VertexConnect Center';
   StartConnect.Checked := True;
 end;
@@ -110,6 +115,13 @@ begin
     CreateShellLink(ExpandConstant('{autodesktop}\VertexConnect Center.lnk'),
       'VertexConnect Center', ExpandConstant('{app}\VertexConnectCenter.exe'),
       '', ExpandConstant('{app}'), ExpandConstant('{app}\VertexConnectCenter.exe'), 0, SW_SHOWNORMAL);
+  if CurStep = ssDone then begin
+    if AutoStartWindows.Checked then
+      RegWriteStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run',
+        'VertexConnectCenter', '"' + ExpandConstant('{app}\VertexConnectCenter.exe') + '" --minimized')
+    else
+      RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'VertexConnectCenter');
+  end;
   if (CurStep = ssDone) and not WizardSilent and StartConnect.Checked then begin
     if IsAdminInstallMode then
       Launched := ExecAsOriginalUser(ExpandConstant('{app}\VertexConnectCenter.exe'), '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, ResultCode)

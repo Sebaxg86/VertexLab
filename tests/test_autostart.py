@@ -1,0 +1,111 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import win_autostart
+from connect_config import ConnectConfig
+from connect_service import ConnectRuntime
+from edition import CENTER, PERSONAL
+from test_racelab import FakeOBS
+
+
+class AutostartObsOBS(FakeOBS):
+    def __init__(self, fail_connect=False):
+        super().__init__()
+        self.enabled = False
+        self.ws = None
+        self.fail_connect = fail_connect
+        self.connect_attempts = 0
+        self.apply_calls = 0
+
+    def connect(self, port=4455, password=''):
+        self.connect_attempts += 1
+        if self.fail_connect:
+            raise ValueError('OBS offline')
+        self.port = port
+        self.enabled = True
+        self.ws = object()
+
+    def disconnect(self):
+        self.ws = None
+
+    def inspect_setup(self, streaming_preset=False):
+        return dict(allOk=True, hasErrors=False, checks=[])
+
+    def apply_recommended_output(self, target_720p30=False):
+        self.apply_calls += 1
+        return dict(allOk=True, hasErrors=False, checks=[])
+
+
+class WinAutostartTests(unittest.TestCase):
+    def test_startup_registry_names_and_minimized_command(self):
+        self.assertEqual(win_autostart.startup_registry_name(CENTER), 'VertexConnectCenter')
+        self.assertEqual(win_autostart.startup_registry_name(PERSONAL), 'VertexConnect')
+        cmd = win_autostart.startup_command(exe_path=r'C:\Program Files\VertexConnect Center\VertexConnectCenter.exe')
+        self.assertTrue(cmd.endswith('VertexConnectCenter.exe" --minimized'))
+
+    def test_launch_obs_background_spawns_with_tray_flags_and_exe_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obs_exe = Path(tmp) / 'obs64.exe'
+            obs_exe.write_text('stub', encoding='utf-8')
+            with patch('win_autostart.is_obs_running', return_value=False), \
+                 patch('win_autostart.find_obs_executable', return_value=obs_exe), \
+                 patch('win_autostart.subprocess.Popen') as popen:
+                res = win_autostart.launch_obs_background(str(obs_exe))
+                self.assertTrue(res['launched'])
+                self.assertEqual(res['path'], str(obs_exe))
+                popen.assert_called_once()
+                args = popen.call_args.args[0]
+                self.assertEqual(args[0], str(obs_exe))
+                self.assertIn('--minimize-to-tray', args)
+                self.assertIn('--disable-shutdown-check', args)
+                self.assertEqual(popen.call_args.kwargs['cwd'], str(obs_exe.parent))
+
+    def test_launch_obs_background_skips_when_already_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obs_exe = Path(tmp) / 'obs64.exe'
+            obs_exe.write_text('stub', encoding='utf-8')
+            with patch('win_autostart.is_obs_running', return_value=True), \
+                 patch('win_autostart.find_obs_executable', return_value=obs_exe), \
+                 patch('win_autostart.subprocess.Popen') as popen:
+                res = win_autostart.launch_obs_background(str(obs_exe))
+                self.assertFalse(res['launched'])
+                self.assertTrue(res['alreadyRunning'])
+                popen.assert_not_called()
+
+    def test_connect_startup_command_and_restore_background_obs_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConnectConfig(Path(tmp) / 'connect.json', Path(tmp) / 'sessions')
+            cfg.save(complete=True, telemetryOnly=False, obsPort=4455, autoLaunchObs=True)
+            obs = AutostartObsOBS(fail_connect=True)
+            with patch('connect_service.current_edition', return_value=CENTER), \
+                 patch('connect_service.is_startup_enabled', return_value=False), \
+                 patch('connect_service.set_startup_enabled', return_value=True) as set_win, \
+                 patch('connect_service.find_obs_executable', return_value=Path(r'C:\OBS\obs64.exe')), \
+                 patch('connect_service.launch_obs_background', return_value=dict(launched=True, path=r'C:\OBS\obs64.exe')) as launch_obs, \
+                 patch('connect_config.protect_password', return_value=''), \
+                 patch('connect_service.ConnectRuntime.start_iracing'):
+                runtime = ConnectRuntime(cfg, obs)
+                try:
+                    runtime.restore()
+                    self.assertEqual(obs.connect_attempts, 1)
+                    launch_obs.assert_called_once()
+
+                    # Configure Windows startup via command
+                    runtime.execute('connect/startup', {'launchWithWindows': True, 'autoLaunchObs': True})
+                    set_win.assert_called_once_with(CENTER, True)
+                    self.assertTrue(cfg.values['launchWithWindows'])
+                    self.assertTrue(cfg.values['autoLaunchObs'])
+
+                    # Once OBS opens, helper reconnects and arming updates automatically.
+                    obs.fail_connect = False
+                    self.assertTrue(runtime._connect_saved_obs(allow_launch=False))
+                    self.assertIsNotNone(obs.ws)
+                    self.assertEqual(obs.apply_calls, 1)
+                finally:
+                    runtime.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -21,6 +21,7 @@ def main():
     parser.add_argument('--port', type=int, default=8766)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--headless', action='store_true', help='Run service only for development and tests')
+    parser.add_argument('--minimized', action='store_true', help='Start minimized in system tray')
     parser.add_argument('--uninstall-cleanup', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.uninstall_cleanup:
@@ -70,7 +71,7 @@ def main():
             except KeyboardInterrupt:
                 pass
         else:
-            desktop(runtime, config, url)
+            desktop(runtime, config, url, start_minimized=args.minimized)
     except Exception:
         logging.exception('VertexConnect could not start')
         show_error('No se pudo abrir VertexConnect. Revisa connect.log en la carpeta de configuración.')
@@ -104,7 +105,7 @@ def confirm_stop_and_quit():
     return True
 
 
-def desktop(runtime, config, url):
+def desktop(runtime, config, url, start_minimized=False):
     import webview
     import pystray
     from PIL import Image
@@ -204,7 +205,8 @@ def desktop(runtime, config, url):
         except Exception:
             logging.exception('Notification icon unavailable; keeping the window open')
             tray = None
-        show_settings()
+        if not (start_minimized and tray is not None):
+            show_settings()
 
     window.events.before_show += lambda: placement.center(window)
     window.events.moved += lambda *args: placement.remember(window)

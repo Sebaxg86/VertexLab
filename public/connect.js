@@ -196,7 +196,8 @@ function render(){
  el('obs-signal').dataset.tone=obs.tone;
  el('obs-signal-label').textContent=obs.text;
  for(const input of el('obs-fields').querySelectorAll('input,button'))input.disabled=locked||only;
- for(const id of ['udp-port','apply-port','telemetry-only','data-path','browse-folder','save-folder','auto-record'])el(id).disabled=locked;
+ for(const id of ['udp-port','apply-port','telemetry-only','data-path','browse-folder','save-folder','auto-record','launch-with-windows','auto-launch-obs'])el(id).disabled=locked;
+ el('auto-launch-obs').disabled=locked||only;
  el('obs-state').textContent=only?'Solo telemetría · sin video':externalObs?(state.obs.externalPaused?'OBS tiene una grabación pausada. Detenla en OBS para grabar sesiones automáticamente.':'OBS ya está grabando por tu cuenta. Detenla en OBS para grabar sesiones automáticamente.'):obsVerified&&state.obs.connected?'OBS conectado · listo para grabar':'OBS pendiente de conexión';
 
  const chk=VertexConnectModel.obsChecklistState(obsChecks,OBS_CHECK_KEYS);
@@ -318,6 +319,8 @@ async function refresh(){
    el('data-path').value=state.connect.dataPath;
    el('auto-record').checked=state.connect.auto;
    el('telemetry-only').checked=state.connect.telemetryOnly;
+   el('launch-with-windows').checked=!!state.connect.launchWithWindows;
+   el('auto-launch-obs').checked=!!state.connect.autoLaunchObs;
    obsVerified=state.obs.connected;
    quickMode=state.connect.complete;
    if(quickMode)obsChecks={scene:true,format:true,encoder:true,video:true};
@@ -433,6 +436,8 @@ async function saveSessionsFolder(path){
 }
 el('save-folder').onclick=action(async()=>{await saveSessionsFolder(el('data-path').value);});
 el('auto-record').onchange=action(async()=>{if(state.connect.complete)await request('auto',{enabled:el('auto-record').checked});});
+el('launch-with-windows').onchange=action(async()=>{await request('connect/startup',{launchWithWindows:el('launch-with-windows').checked});});
+el('auto-launch-obs').onchange=action(async()=>{await request('connect/startup',{autoLaunchObs:el('auto-launch-obs').checked});});
 el('open-app').onclick=action(async()=>{
  const typed=el('data-path').value.trim();
  if(typed&&state?.connect&&typed!==state.connect.dataPath&&!state.recording){await saveSessionsFolder(typed);}
@@ -467,6 +472,8 @@ window.addEventListener('vertexconnectshown',async()=>{
   el('data-path').value=state.connect.dataPath;
   el('auto-record').checked=state.connect.auto;
   el('telemetry-only').checked=state.connect.telemetryOnly;
+  el('launch-with-windows').checked=!!state.connect.launchWithWindows;
+  el('auto-launch-obs').checked=!!state.connect.autoLaunchObs;
   obsVerified=state.obs.connected;
   render();
  }

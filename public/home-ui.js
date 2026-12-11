@@ -146,10 +146,29 @@ function createAvailability(item){
  return availability;
 }
 const HomeLibrary=(()=>{
- const ROW=112,PAGE=12;
+ const ROW=112,PAGE=48;
  let items=[],total=null,nextOffset=0,pending=null,generation=0,failed=false,renderKey='',scheduled=false,pickerLimit=12;
  let simFilter='all',availableSims=[],simCounts={};
  const cards=new Map();
+ const expandedGroups=new Map();
+ function formatGroupWhen(sec){
+  if(!Number.isFinite(sec)||sec<=0)return '';
+  const d=new Date(sec*1000);
+  const day=d.toLocaleDateString('es-MX',{day:'2-digit',month:'short'}).replace('.','');
+  const clk=d.toLocaleTimeString('es-MX',{hour:'numeric',minute:'2-digit',hour12:true}).replace(/\s*([ap])\.?\s*m\.?/i,(_,p)=>` ${p.toLowerCase()}m`);
+  return `${day} · ${clk}`;
+ }
+ function formatPhaseClock(sec){
+  if(!Number.isFinite(sec)||sec<=0)return '';
+  const mins=Math.floor(sec/60),rem=Math.round(sec%60);
+  if(mins>=60){const h=Math.floor(mins/60),m=mins%60;return m?`${h}h ${m}m`:`${h}h`;}
+  return mins?`${mins}m ${String(rem).padStart(2,'0')}s`:`${rem}s`;
+ }
+ function formatCompactLap(ms){
+  if(!Number.isFinite(ms)||ms<=0)return null;
+  const m=Math.floor(ms/60000),s=((ms%60000)/1000).toFixed(3).padStart(6,'0');
+  return `${m}:${s}`;
+ }
  function visiblePicker(){return !$('session-picker').hidden&&!$('session-picker').inert;}
  function renderPicker(){renderPickerSessions(items.slice(0,pickerLimit));$('picker-count').textContent=total??items.length;}
  function renderSimFilter(){
@@ -212,28 +231,147 @@ const HomeLibrary=(()=>{
   if(item.demo)gear.hidden=true;
   const check=document.createElement('input');check.type='checkbox';check.className='home-export-check';check.setAttribute('aria-label','Seleccionar '+(item.name||item.carName)+' para exportar');check.onchange=()=>toggleHomeExport(item,check.checked);card.append(check,button,availability,gear);syncHomeExportRow(card,item);cards.set(item.id,card);return card;
  }
+ function renderPhaseRow(phaseEntry){
+  const {item,phase,label}=phaseEntry;
+  const rowEl=document.createElement('div');
+  rowEl.className=`home-race-phase-item is-${phase}`+(item.featured?' is-featured':'');
+  rowEl.dataset.id=item.id;
+
+  const check=document.createElement('input');
+  check.type='checkbox';
+  check.className='home-export-check';
+  check.setAttribute('aria-label','Seleccionar '+(item.name||item.carName)+' para exportar');
+  check.onchange=()=>toggleHomeExport(item,check.checked);
+
+  const btn=document.createElement('button');
+  btn.type='button';
+  btn.className='home-phase-btn';
+  btn.id='home-open-'+item.id;
+  btn.onclick=action(async()=>{if(homeExportMode){if(!item.demo)toggleHomeExport(item);return;}btn.disabled=true;closeHomeMenus();try{await transitionView(()=>load(item.id));}finally{btn.disabled=false;}});
+
+  const left=document.createElement('span');left.className='home-phase-left';
+  const tag=document.createElement('span');tag.className=`home-phase-pill is-${phase}`;tag.textContent=label;
+  const metaCopy=document.createElement('span');metaCopy.className='home-phase-meta';
+  const parts=[];
+  const dur=formatPhaseClock(item.duration);
+  if(dur)parts.push(dur);
+  if(Number.isFinite(item.lapCount))parts.push(`${item.lapCount} ${item.lapCount===1?'vta':'vtas'}`);
+  metaCopy.textContent=parts.join(' · ')||'Stint';
+  left.append(tag,metaCopy);
+
+  const right=document.createElement('span');right.className='home-phase-right';
+  const bestStr=formatCompactLap(item.bestMs);
+  if(bestStr){
+   const bestEl=document.createElement('strong');bestEl.className='home-phase-best';bestEl.textContent=bestStr;
+   right.append(bestEl);
+  }
+  const arrow=document.createElement('span');arrow.className='home-phase-open';arrow.textContent='Abrir →';
+  right.append(arrow);
+  btn.append(left,right);
+
+  const availability=createAvailability(item);
+  const gear=document.createElement('button');
+  gear.id='home-settings-'+item.id;
+  gear.className='home-row-settings';
+  gear.innerHTML=$('settings-toggle').innerHTML;
+  gear.setAttribute('aria-label','Opciones de '+(item.name||item.carName));
+  gear.setAttribute('aria-expanded','false');
+  gear.setAttribute('aria-controls','home-row-menu');
+  gear.onclick=()=>openHomeSessionMenu(item,gear);
+  if(item.demo)gear.hidden=true;
+
+  rowEl.append(check,btn,availability,gear);
+  syncHomeExportRow(rowEl,item);
+  return rowEl;
+ }
+ function renderRaceEventBlock(ev){
+  const wrap=document.createElement('div');
+  wrap.className='home-race-event';
+  const head=document.createElement('div');
+  head.className='home-race-event-head';
+  const badge=document.createElement('span');badge.className='home-race-badge';badge.textContent='CARRERA';
+  const copy=document.createElement('div');copy.className='home-race-event-copy';
+  const title=document.createElement('strong');title.textContent=ev.car;
+  const sub=document.createElement('small');sub.textContent=ev.layout?`${ev.circuit} · ${ev.layout}`:ev.circuit;
+  copy.append(title,sub);
+  const seq=document.createElement('span');seq.className='home-race-seq';seq.textContent=ev.phases.map(p=>p.label).join(' → ');
+  head.append(badge,copy,seq);
+  const phasesList=document.createElement('div');
+  phasesList.className='home-race-phases';
+  for(const ph of ev.phases)phasesList.append(renderPhaseRow(ph));
+  wrap.append(head,phasesList);
+  return wrap;
+ }
+ function renderGroupCard(group,isFirst){
+  if(!expandedGroups.has(group.id))expandedGroups.set(group.id,isFirst);
+  const expanded=expandedGroups.get(group.id)===true;
+  const card=document.createElement('article');
+  card.className='home-session-group'+(expanded?' is-expanded':'')+(group.hasRaceEvent?' has-race':'');
+  card.setAttribute('role','listitem');
+
+  const header=document.createElement('button');
+  header.type='button';
+  header.className='home-group-header';
+  header.setAttribute('aria-expanded',String(expanded));
+  header.onclick=()=>{
+   expandedGroups.set(group.id,!expanded);
+   render(true);
+  };
+
+  const main=document.createElement('div');main.className='home-group-main';
+  const top=document.createElement('div');top.className='home-group-top';
+  const when=document.createElement('span');when.className='home-group-when';when.textContent=formatGroupWhen(group.startedAt);
+  top.append(when);
+  if(group.hasRaceEvent){
+   const raceTag=document.createElement('span');raceTag.className='home-group-pill is-race';raceTag.textContent='CARRERA';
+   top.append(raceTag);
+  }
+  const title=document.createElement('strong');title.className='home-group-title';title.textContent=group.title;
+  const sub=document.createElement('small');sub.className='home-group-sub';sub.textContent=group.subtitle;
+  main.append(top,title);
+  if(group.subtitle)main.append(sub);
+
+  const aside=document.createElement('div');aside.className='home-group-aside';
+  const counts=document.createElement('span');counts.className='home-group-counts';
+  counts.textContent=`${group.stintCount} ${group.stintCount===1?'stint':'stints'}`+(group.totalLaps>0?` · ${group.totalLaps} vtas`:'');
+  const caret=document.createElement('span');caret.className='home-group-caret';caret.setAttribute('aria-hidden','true');caret.textContent='▾';
+  aside.append(counts,caret);
+  header.append(main,aside);
+
+  const body=document.createElement('div');
+  body.className='home-group-body';
+  body.hidden=!expanded;
+  if(expanded){
+   for(const entry of group.entries){
+    if(entry.kind==='race_event'){
+     body.append(renderRaceEventBlock(entry));
+    }else{
+     const stintWrap=document.createElement('div');
+     stintWrap.className='home-group-stint';
+     stintWrap.append(row(entry.item));
+     body.append(stintWrap);
+    }
+   }
+  }
+  card.append(header,body);
+  return card;
+ }
  function render(force=false){
-  setViewText('home-library-count',total===null?'…':String(total));
+  const groups=VertexHomeModel.groupLibrarySessions(items);
+  setViewText('home-library-count',total===null?'…':String(groups.length));
   const empty=total===0&&!pending&&!failed;$('home-library-empty').hidden=!empty;$('home-library-scroll').hidden=empty;
   $('home-library-status').dataset.loading=String(!!pending);
   setViewText('home-library-status',failed?'No se pudo cargar la biblioteca.':pending?'Cargando sesiones…':nextOffset===null?'':'Desliza para ver más sesiones');
   $('home-library-retry').hidden=!failed;
   if(!homeActive)return;
-  const scroll=$('home-library-scroll'),range=VertexHomeModel.windowRange(items.length,scroll.scrollTop,scroll.clientHeight,ROW);
-  const key=[generation,range.start,range.end,items.length,total].join(':');if(!force&&key===renderKey)return;renderKey=key;
+  const expSig=groups.map(g=>`${g.id}:${expandedGroups.get(g.id)?1:0}`).join(',');
+  const key=[generation,items.length,total,homeExportMode?1:0,expSig].join('|');
+  if(!force&&key===renderKey)return;
+  renderKey=key;
   const focused=document.activeElement?.closest('#home-library-rows')?document.activeElement.id:null;
   const container=$('home-library-rows');
-  let top=container.querySelector('[data-spacer="top"]'),bottom=container.querySelector('[data-spacer="bottom"]');
-  if(!top){top=document.createElement('div');top.dataset.spacer='top';top.setAttribute('aria-hidden','true');container.prepend(top);}
-  if(!bottom){bottom=document.createElement('div');bottom.dataset.spacer='bottom';bottom.setAttribute('aria-hidden','true');container.append(bottom);}
-  top.style.height=range.top+'px';bottom.style.height=range.bottom+'px';
-  const nodes=[],keep=new Map();
-  for(let i=range.start;i<range.end;i++){const item=items[i],card=row(item,i);card.setAttribute('aria-posinset',i+1);card.setAttribute('aria-setsize',total??items.length);nodes.push(card);keep.set(item.id,card);}
-  for(const node of [...container.children])if(node.dataset.id&&keep.get(node.dataset.id)!==node)node.remove();
-  let cursor=top.nextSibling;
-  for(const card of nodes){if(card===cursor)cursor=cursor.nextSibling;else container.insertBefore(card,cursor||bottom);}
-  for(const id of cards.keys())if(!keep.has(id))cards.delete(id);
-  if(focused){const target=$(focused)||scroll;target.focus({preventScroll:true});}
+  container.replaceChildren(...groups.map((group,idx)=>renderGroupCard(group,idx===0)));
+  if(focused){const target=$(focused)||$('home-library-scroll');target.focus({preventScroll:true});}
  }
  async function loadMore(){
   if(pending)return pending;if(nextOffset===null)return;
@@ -259,10 +397,10 @@ const HomeLibrary=(()=>{
  }
  async function refresh(){
   homeAllSelected=false;syncHomeExportControls();
-  generation++;pending=null;nextOffset=0;total=null;items=[];cards.clear();renderKey='';pickerLimit=12;
+  generation++;pending=null;nextOffset=0;total=null;items=[];cards.clear();expandedGroups.clear();renderKey='';pickerLimit=12;
   closeHomeMenus();$('home-library-scroll').scrollTop=0;return loadMore();
  }
- function schedule(){if(scheduled)return;scheduled=true;requestAnimationFrame(()=>{scheduled=false;render();const scroll=$('home-library-scroll');if(scroll.scrollTop+scroll.clientHeight>=items.length*ROW-ROW*2)loadMore();});}
+ function schedule(){if(scheduled)return;scheduled=true;requestAnimationFrame(()=>{scheduled=false;render();const scroll=$('home-library-scroll');if(scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<160)loadMore();});}
  async function morePicker(){if(pending)return;if(pickerLimit<items.length){pickerLimit+=PAGE;renderPicker();}else if(nextOffset!==null){pickerLimit+=PAGE;await loadMore();renderPicker();}}
  return {refresh,loadMore,render,changed,removed,renderPicker,morePicker,schedule,setSimFilter,currentSimFilter};
 })();
@@ -294,8 +432,7 @@ function setupHome(){
  $('home-cloud-trigger').onclick=()=>{const open=$('home-cloud-trigger').getAttribute('aria-expanded')!=='true';closeHomeMenus();if(open){globalThis.VertexCloud?.renderMenu?.();setHeaderDrop('home-cloud-menu','home-cloud-trigger',true);positionHomeMenu($('home-cloud-menu'),$('home-cloud-trigger'));}};
  globalThis.VertexCloud?.init?.().then(()=>{VertexCloud.pollJobs?.();return HomeLibrary.refresh();}).catch(()=>{});
  globalThis.VertexCloud?.onJobUpdate?.(()=>{
-  for(const row of $('home-library-rows').children){
-   if(!row.dataset.id)continue;
+  for(const row of $('home-library-rows').querySelectorAll('[data-id]')){
    const status=row.querySelector('[data-storage="cloud"]');
    if(status)applyCloudProgress(status,{id:row.dataset.id,availability:{cloud:status.classList.contains('available')}});
   }
