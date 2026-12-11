@@ -197,13 +197,14 @@ function render(){
 
  const only=el('telemetry-only').checked;
  const externalObs=!only&&!!state.obs.connected&&!!state.obs.externalRecording;
+ const launchingObs=!only&&!state.obs.connected&&!!c.obsLaunching;
  const obs=VertexConnectModel.obsState(!!state.obs.connected,only,externalObs);
- el('obs-signal').dataset.tone=obs.tone;
- el('obs-signal-label').textContent=obs.text;
+ el('obs-signal').dataset.tone=launchingObs?'yellow':obs.tone;
+ el('obs-signal-label').textContent=launchingObs?'INICIANDO OBS':obs.text;
  for(const input of el('obs-fields').querySelectorAll('input,button'))input.disabled=locked||only;
  for(const id of ['udp-port','apply-port','telemetry-only','data-path','browse-folder','save-folder','auto-record','launch-with-windows','auto-launch-obs'])el(id).disabled=locked;
  el('auto-launch-obs').disabled=locked||only;
- el('obs-state').textContent=only?'Solo telemetría · sin video':externalObs?(state.obs.externalPaused?'OBS tiene una grabación pausada. Detenla en OBS para grabar sesiones automáticamente.':'OBS ya está grabando por tu cuenta. Detenla en OBS para grabar sesiones automáticamente.'):obsVerified&&state.obs.connected?'OBS conectado · listo para grabar':'OBS pendiente de conexión';
+ el('obs-state').textContent=only?'Solo telemetría · sin video':externalObs?(state.obs.externalPaused?'OBS tiene una grabación pausada. Detenla en OBS para grabar sesiones automáticamente.':'OBS ya está grabando por tu cuenta. Detenla en OBS para grabar sesiones automáticamente.'):launchingObs?'Iniciando y configurando OBS automáticamente…':obsVerified&&state.obs.connected?'OBS conectado · listo para grabar':'OBS pendiente de conexión';
 
  const chk=VertexConnectModel.obsChecklistState(obsChecks,OBS_CHECK_KEYS);
  const canContinue=VertexConnectModel.canContinueObs(!!state.obs.connected,obsVerified,only,chk.complete);
@@ -330,7 +331,16 @@ async function refresh(){
    quickMode=state.connect.complete;
    if(quickMode)obsChecks={scene:true,format:true,encoder:true,video:true};
    step=quickMode?3:1;
+  }else if(!quickMode&&state.connect.complete){
+   quickMode=true;
+   obsVerified=!!state.obs.connected;
+   obsChecks={scene:true,format:true,encoder:true,video:true};
+   step=3;
+   el('auto-record').checked=!!state.connect.auto;
+   el('telemetry-only').checked=!!state.connect.telemetryOnly;
+   if(!state.connect.error)error('');
   }
+  if(state.obs.connected&&state.connect.edition==='center')obsVerified=true;
   if(state.connect.error&&!busy)error(state.connect.error);
   render();
  }catch(e){error(e.message);}finally{polling=false;}

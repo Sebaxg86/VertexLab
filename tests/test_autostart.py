@@ -51,10 +51,14 @@ class WinAutostartTests(unittest.TestCase):
             obs_exe.write_text('stub', encoding='utf-8')
             with patch('win_autostart.is_obs_running', return_value=False), \
                  patch('win_autostart.find_obs_executable', return_value=obs_exe), \
+                 patch('win_autostart.ensure_obs_first_run_ready') as prep_ini, \
+                 patch('win_autostart.ensure_obs_websocket_enabled') as prep_ws, \
                  patch('win_autostart.subprocess.Popen') as popen:
                 res = win_autostart.launch_obs_background(str(obs_exe))
                 self.assertTrue(res['launched'])
                 self.assertEqual(res['path'], str(obs_exe))
+                prep_ini.assert_called_once()
+                prep_ws.assert_called_once_with(port=4455)
                 popen.assert_called_once()
                 args = popen.call_args.args[0]
                 self.assertEqual(args[0], str(obs_exe))
@@ -128,6 +132,92 @@ class WinAutostartTests(unittest.TestCase):
             after = json.loads(cfg_path.read_text(encoding='utf-8'))
             self.assertEqual(after['server_port'], 4466)
             self.assertEqual(after['server_password'], 'keepme')
+
+    def test_ensure_obs_first_run_ready_seeds_user_and_global_ini_without_overwriting_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obs_dir = Path(tmp) / 'obs-studio'
+            res = win_autostart.ensure_obs_first_run_ready(config_dir=obs_dir)
+            self.assertTrue(res['updated'])
+            self.assertEqual(len(res['paths']), 2)
+            for name in ('user.ini', 'global.ini'):
+                text = (obs_dir / name).read_text(encoding='utf-8')
+                self.assertIn('[General]\nFirstRun=true', text)
+                self.assertIn('[BasicWindow]\nSysTrayEnabled=true', text)
+
+            # Existing custom values and other sections stay untouched; missing keys are added cleanly.
+            (obs_dir / 'user.ini').write_text(
+                '[General]\nFirstRun=false\nCustomKey=KeepValue\n\n[BasicWindow]\nGeometry=AAAA\n',
+                encoding='utf-8',
+            )
+            (obs_dir / 'global.ini').unlink()
+            second = win_autostart.ensure_obs_first_run_ready(config_dir=obs_dir)
+            self.assertTrue(second['updated'])
+            user_text = (obs_dir / 'user.ini').read_text(encoding='utf-8')
+            self.assertIn('FirstRun=false', user_text)
+            self.assertNotIn('FirstRun=true', user_text)
+            self.assertIn('CustomKey=KeepValue', user_text)
+            self.assertIn('SysTrayEnabled=true', user_text)
+            self.assertIn('Geometry=AAAA', user_text)
+
+            # Third call is an idempotent no-op.
+            third = win_autostart.ensure_obs_first_run_ready(config_dir=obs_dir)
+            self.assertFalse(third['updated'])
+            self.assertEqual(third['paths'], [])
+
+    def test_center_brand_new_pc_auto_launches_obs_and_auto_completes_setup_without_wizard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConnectConfig(Path(tmp) / 'connect.json', Path(tmp) / 'sessions')
+            self.assertFalse(cfg.values['complete'])
+            obs = AutostartObsOBS(fail_connect=True)
+            with patch('connect_service.current_edition', return_value=CENTER), \
+                 patch('connect_service.is_startup_enabled', return_value=True), \
+                 patch('connect_service.find_obs_executable', return_value=Path(r'C:\OBS\obs64.exe')), \
+                 patch('connect_service.launch_obs_background', return_value=dict(launched=True, path=r'C:\OBS\obs64.exe')) as launch_obs, \
+                 patch('connect_config.protect_password', return_value=''), \
+                 patch('connect_service.ConnectRuntime.start_iracing'):
+                runtime = ConnectRuntime(cfg, obs)
+                try:
+                    runtime.restore()
+                    launch_obs.assert_called_once()
+                    self.assertIsNone(runtime.setup_error)
+                    st = runtime.status()['connect']
+                    self.assertTrue(st['obsLaunching'])
+                    self.assertFalse(st['complete'])
+
+                    # OBS finishes starting -> connects, configures 720p30 + scene, auto-completes and arms.
+                    obs.fail_connect = False
+                    self.assertTrue(runtime._connect_saved_obs(allow_launch=True))
+                    runtime.recorder.auto = runtime.ready() and runtime.config.values['auto']
+                    runtime.recorder.mode = 'armed' if runtime.recorder.auto else 'idle'
+
+                    self.assertTrue(cfg.values['complete'])
+                    self.assertTrue(cfg.values['auto'])
+                    self.assertFalse(cfg.values['telemetryOnly'])
+                    self.assertEqual(obs.apply_calls, 1)
+                    self.assertTrue(runtime.ready())
+                    self.assertEqual(runtime.recorder.mode, 'armed')
+                    self.assertFalse(runtime.status()['connect']['obsLaunching'])
+                finally:
+                    runtime.close()
+
+    def test_personal_edition_does_not_auto_launch_or_autocomplete_before_wizard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConnectConfig(Path(tmp) / 'connect.json', Path(tmp) / 'sessions')
+            obs = AutostartObsOBS(fail_connect=False)
+            with patch('connect_service.current_edition', return_value=PERSONAL), \
+                 patch('connect_service.is_startup_enabled', return_value=False), \
+                 patch('connect_service.find_obs_executable', return_value=Path(r'C:\OBS\obs64.exe')), \
+                 patch('connect_service.launch_obs_background') as launch_obs, \
+                 patch('connect_service.ConnectRuntime.start_iracing'):
+                runtime = ConnectRuntime(cfg, obs)
+                try:
+                    runtime.restore()
+                    launch_obs.assert_not_called()
+                    self.assertEqual(obs.connect_attempts, 0)
+                    self.assertFalse(cfg.values['complete'])
+                    self.assertFalse(runtime.ready())
+                finally:
+                    runtime.close()
 
 
 if __name__ == '__main__':

@@ -8,12 +8,106 @@ from pathlib import Path
 RUN_SUBKEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 
 
-def obs_websocket_config_path():
+def obs_studio_config_dir():
     if os.name != 'nt':
         return None
     appdata = os.environ.get('APPDATA')
     base = Path(appdata) if appdata else (Path.home() / 'AppData' / 'Roaming')
-    return base / 'obs-studio' / 'plugin_config' / 'obs-websocket' / 'config.json'
+    return base / 'obs-studio'
+
+
+def obs_websocket_config_path():
+    root = obs_studio_config_dir()
+    if root is None:
+        return None
+    return root / 'plugin_config' / 'obs-websocket' / 'config.json'
+
+
+def _ensure_ini_defaults(path, defaults):
+    """Losslessly add missing [Section] Key=value entries to an OBS INI file without altering existing entries."""
+    target = Path(path)
+    raw = ''
+    had_bom = False
+    if target.exists():
+        raw = target.read_text(encoding='utf-8')
+        if raw.startswith('\ufeff'):
+            had_bom = True
+            raw = raw[1:]
+    lines = raw.splitlines()
+    sections = []
+    cur_header = None
+    cur_lines = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith('[') and stripped.endswith(']') and len(stripped) >= 2:
+            if cur_header is not None or cur_lines:
+                sections.append([cur_header, cur_lines])
+            cur_header = stripped[1:-1]
+            cur_lines = []
+        else:
+            cur_lines.append(line)
+    if cur_header is not None or cur_lines:
+        sections.append([cur_header, cur_lines])
+
+    changed = False
+    for section_name, kv_map in defaults.items():
+        block = next((s for s in sections if (s[0] or '').lower() == section_name.lower()), None)
+        if block is None:
+            block = [section_name, []]
+            sections.append(block)
+        existing_keys = set()
+        for entry in block[1]:
+            s_entry = entry.strip()
+            if not s_entry or s_entry.startswith((';', '#')) or '=' not in s_entry:
+                continue
+            existing_keys.add(s_entry.split('=', 1)[0].strip().lower())
+        insert_pos = len(block[1])
+        while insert_pos > 0 and not block[1][insert_pos - 1].strip():
+            insert_pos -= 1
+        to_insert = []
+        for k, v in kv_map.items():
+            if k.lower() not in existing_keys:
+                to_insert.append(f'{k}={v}')
+                existing_keys.add(k.lower())
+                changed = True
+        if to_insert:
+            block[1][insert_pos:insert_pos] = to_insert
+
+    if not changed:
+        return False
+
+    out_lines = []
+    for header, block_lines in sections:
+        if header is not None:
+            out_lines.append(f'[{header}]')
+        out_lines.extend(block_lines)
+    content = '\n'.join(out_lines).rstrip('\n') + '\n'
+    if had_bom:
+        content = '\ufeff' + content
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix('.tmp')
+    tmp.write_text(content, encoding='utf-8')
+    tmp.replace(target)
+    return True
+
+
+def ensure_obs_first_run_ready(config_dir=None):
+    """Ensure OBS skips its first-run Auto-Configuration Wizard and enables system tray before first launch."""
+    root = Path(config_dir) if config_dir else obs_studio_config_dir()
+    if root is None:
+        return dict(updated=False, paths=[])
+    if config_dir is None and is_obs_running():
+        return dict(updated=False, alreadyRunning=True, paths=[])
+    defaults = {
+        'General': {'FirstRun': 'true'},
+        'BasicWindow': {'SysTrayEnabled': 'true'},
+    }
+    updated_paths = []
+    for filename in ('user.ini', 'global.ini'):
+        ini_path = root / filename
+        if _ensure_ini_defaults(ini_path, defaults):
+            updated_paths.append(str(ini_path))
+    return dict(updated=bool(updated_paths), paths=updated_paths)
 
 
 def ensure_obs_websocket_enabled(port=4455, config_path=None):
@@ -178,6 +272,10 @@ def launch_obs_background(custom_path='', port=4455):
     exe = find_obs_executable(custom_path=custom_path)
     if not exe:
         return dict(launched=False, alreadyRunning=False, path='')
+    try:
+        ensure_obs_first_run_ready()
+    except OSError:
+        pass
     try:
         ensure_obs_websocket_enabled(port=port)
     except OSError:

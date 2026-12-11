@@ -41,6 +41,7 @@ class ConnectRuntime(Runtime):
         self._ini_cache = None
         self._last_obs_reconnect_at = 0.0
         self._last_obs_launch_at = 0.0
+        self._obs_launching_until = 0.0
         iracing_config = dict(
             telemetryDir=config.values.get('iracingTelemetryDir') or None,
             replayDir=config.values.get('iracingReplayDir') or None,
@@ -174,11 +175,11 @@ class ConnectRuntime(Runtime):
         udp_ok = sim_source == SIM_IRACING or not self.live['udpError']
         return self.config.values['complete'] and udp_ok and (self.config.values['telemetryOnly'] or (obs.enabled and obs.ws is not None))
 
-    def _try_launch_obs_background(self):
-        if not self.config.values.get('autoLaunchObs'):
+    def _try_launch_obs_background(self, force=False):
+        if not self.config.values.get('autoLaunchObs') and self.edition != CENTER:
             return None
         now = time.monotonic()
-        if self._last_obs_launch_at and (now - self._last_obs_launch_at) < 45.0:
+        if not force and self._last_obs_launch_at and (now - self._last_obs_launch_at) < 45.0:
             return None
         self._last_obs_launch_at = now
         try:
@@ -187,30 +188,53 @@ class ConnectRuntime(Runtime):
                 port=self.config.values.get('obsPort', 4455),
             )
             if res.get('launched'):
+                self._obs_launching_until = time.monotonic() + 25.0
                 logging.info('Launched OBS silently in background: %s', res.get('path'))
             return res
         except Exception as err:
             logging.warning('Could not launch OBS in background: %r', err)
             return None
 
+    def _maybe_autocomplete_center(self):
+        if self.edition != CENTER or self.config.values.get('complete'):
+            return False
+        obs = self.recorder.obs
+        if not (obs.enabled and obs.ws is not None):
+            return False
+        sim_source = self.config.values.get('simSource') or SIM_IRACING
+        self.config.save(
+            complete=True,
+            auto=True,
+            telemetryOnly=False,
+            simSource=sim_source,
+            udpPort=self.udp_port,
+            dataPath=str(self.data),
+        )
+        logging.info('Auto-completed initial Center setup after OBS auto-configuration')
+        return True
+
     def _connect_saved_obs(self, allow_launch=False):
         obs = self.recorder.obs
         try:
             obs.connect(self.config.values['obsPort'], self.config.password())
+            self._obs_launching_until = 0.0
             self.recorder.recover_obs_recording()
             self._maybe_apply_center_obs_preset()
             self._refresh_obs_setup()
+            self._maybe_autocomplete_center()
             self.setup_error = None
             return True
         except ValueError as error:
-            self.setup_error = str(error)
-            if allow_launch:
-                self._try_launch_obs_background()
+            launch_res = self._try_launch_obs_background() if allow_launch else None
+            if (launch_res and launch_res.get('launched')) or time.monotonic() < self._obs_launching_until:
+                self.setup_error = None
+            else:
+                self.setup_error = str(error)
             return False
 
     def restore(self):
         self._sync_obs_scenes()
-        if self.config.values['complete'] and not self.config.values['telemetryOnly']:
+        if (self.config.values['complete'] or self.edition == CENTER) and not self.config.values['telemetryOnly']:
             self._connect_saved_obs(allow_launch=True)
         self.recorder.auto = self.ready() and self.config.values['auto']
         self.recorder.mode = 'armed' if self.recorder.auto else 'idle'
@@ -251,13 +275,14 @@ class ConnectRuntime(Runtime):
                                     obs.error = None
                 elif (
                     obs.ws is None
-                    and self.config.values.get('complete')
+                    and (self.config.values.get('complete') or self.edition == CENTER)
                     and not self.config.values.get('telemetryOnly')
                     and not self.recorder.meta
                     and not obs.owned
                 ):
                     now = time.monotonic()
-                    if not self._last_obs_reconnect_at or (now - self._last_obs_reconnect_at) >= 6.0:
+                    interval = 2.0 if now < self._obs_launching_until else 6.0
+                    if not self._last_obs_reconnect_at or (now - self._last_obs_reconnect_at) >= interval:
                         self._last_obs_reconnect_at = now
                         if self._connect_saved_obs(allow_launch=True):
                             self.recorder.auto = self.ready() and self.config.values['auto']
@@ -292,6 +317,7 @@ class ConnectRuntime(Runtime):
                                  edition=self.edition,
                                  launchWithWindows=is_startup_enabled(self.edition) or bool(self.config.values.get('launchWithWindows')),
                                  autoLaunchObs=bool(self.config.values.get('autoLaunchObs')),
+                                 obsLaunching=bool(self.recorder.obs.ws is None and time.monotonic() < self._obs_launching_until),
                                  obsExecutablePath=str(find_obs_executable(self.config.values.get('obsExecutablePath', '')) or ''))
         if self.hub_sync:
             result['connect']['hub'] = self.hub_sync.state()
@@ -447,14 +473,33 @@ class ConnectRuntime(Runtime):
                 self.preview_cache.clear()
                 self.config.save(dataPath=str(self.data))
             elif name == 'connect/obs':
-                if not (self.forza_confirmed or self.iracing_confirmed or self.config.values['complete']):
+                if not (self.forza_confirmed or self.iracing_confirmed or self.config.values['complete'] or self.edition == CENTER):
                     raise ValueError('Primero conecta tu simulador')
                 port = ConnectConfig.port(body.get('port', 4455))
                 self.config.save(obsPort=port)
                 password = str(body.get('password') or self.config.password())
                 # Protect before connecting; never persist plaintext credentials.
                 secret = protect_password(password)
-                super().execute('obs', dict(port=port, password=password))
+                try:
+                    super().execute('obs', dict(port=port, password=password))
+                except ValueError as err:
+                    if not (self.config.values.get('autoLaunchObs') or self.edition == CENTER):
+                        raise
+                    res = self._try_launch_obs_background(force=True)
+                    if not (res and res.get('launched')):
+                        raise
+                    last_err = err
+                    for _ in range(12):
+                        time.sleep(1.0)
+                        try:
+                            super().execute('obs', dict(port=port, password=password))
+                            last_err = None
+                            break
+                        except ValueError as retry_err:
+                            last_err = retry_err
+                    if last_err is not None:
+                        raise last_err
+                self._obs_launching_until = 0.0
                 effective_password = getattr(r.obs, 'password', None)
                 if effective_password and effective_password != password:
                     secret = protect_password(effective_password)
@@ -472,6 +517,7 @@ class ConnectRuntime(Runtime):
                     if scene_changes:
                         self.config.save(**scene_changes)
                         self._sync_obs_scenes()
+                self._maybe_autocomplete_center()
                 self.setup_error = None
                 r.auto = self.ready() and self.config.values['auto']
                 r.mode = 'armed' if r.auto else 'idle'
