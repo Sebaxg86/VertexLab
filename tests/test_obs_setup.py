@@ -278,8 +278,9 @@ class ObsSetupTests(unittest.TestCase):
         self.assertEqual(after['video']['baseWidth'], 1920)
         self.assertEqual(after['video']['baseHeight'], 1080)
         self.assertEqual(after['video']['fps'], 30)
-        self.assertEqual(fake.profile_params[('SimpleOutput', 'RecFormat2')], 'hybrid_mp4')
-        self.assertEqual(fake.profile_params[('SimpleOutput', 'RecQuality')], 'Small')
+        self.assertEqual(fake.profile_params[('Output', 'Mode')], 'Advanced')
+        self.assertEqual(fake.profile_params[('AdvOut', 'RecFormat2')], 'hybrid_mp4')
+        self.assertEqual(fake.profile_params[('AdvOut', 'RecEncoder')], 'obs_x264')
 
     def test_center_runtime_auto_applies_720p30_preset_once(self):
         from unittest.mock import MagicMock

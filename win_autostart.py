@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 RUN_SUBKEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
@@ -91,8 +92,202 @@ def _ensure_ini_defaults(path, defaults):
     return True
 
 
+def _set_ini_values(path, updates):
+    """Losslessly update or insert [Section] Key=value entries in an OBS INI file while preserving other entries."""
+    target = Path(path)
+    raw = ''
+    had_bom = False
+    if target.exists():
+        raw = target.read_text(encoding='utf-8')
+        if raw.startswith('\ufeff'):
+            had_bom = True
+            raw = raw[1:]
+    lines = raw.splitlines()
+    sections = []
+    cur_header = None
+    cur_lines = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith('[') and stripped.endswith(']') and len(stripped) >= 2:
+            if cur_header is not None or cur_lines:
+                sections.append([cur_header, cur_lines])
+            cur_header = stripped[1:-1]
+            cur_lines = []
+        else:
+            cur_lines.append(line)
+    if cur_header is not None or cur_lines:
+        sections.append([cur_header, cur_lines])
+
+    changed = False
+    for section_name, kv_map in updates.items():
+        block = next((s for s in sections if (s[0] or '').lower() == section_name.lower()), None)
+        if block is None:
+            block = [section_name, []]
+            sections.append(block)
+        seen_keys = set()
+        for idx, entry in enumerate(block[1]):
+            s_entry = entry.strip()
+            if not s_entry or s_entry.startswith((';', '#')) or '=' not in s_entry:
+                continue
+            k_part = s_entry.split('=', 1)[0].strip()
+            match_key = next((uk for uk in kv_map if uk.lower() == k_part.lower()), None)
+            if match_key is not None:
+                seen_keys.add(match_key.lower())
+                desired = f'{match_key}={kv_map[match_key]}'
+                if entry != desired:
+                    block[1][idx] = desired
+                    changed = True
+        insert_pos = len(block[1])
+        while insert_pos > 0 and not block[1][insert_pos - 1].strip():
+            insert_pos -= 1
+        to_insert = []
+        for k, v in kv_map.items():
+            if k.lower() not in seen_keys:
+                to_insert.append(f'{k}={v}')
+                seen_keys.add(k.lower())
+                changed = True
+        if to_insert:
+            block[1][insert_pos:insert_pos] = to_insert
+
+    if not changed:
+        return False
+
+    out_lines = []
+    for header, block_lines in sections:
+        if header is not None:
+            out_lines.append(f'[{header}]')
+        out_lines.extend(block_lines)
+    content = '\n'.join(out_lines).rstrip('\n') + '\n'
+    if had_bom:
+        content = '\ufeff' + content
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix('.tmp')
+    tmp.write_text(content, encoding='utf-8')
+    tmp.replace(target)
+    return True
+
+
+def _read_ini_value(path, section_name, key_name):
+    target = Path(path)
+    if not target.is_file():
+        return None
+    try:
+        raw = target.read_text(encoding='utf-8')
+    except OSError:
+        return None
+    if raw.startswith('\ufeff'):
+        raw = raw[1:]
+    in_section = False
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.startswith('[') and s.endswith(']') and len(s) >= 2:
+            in_section = s[1:-1].lower() == section_name.lower()
+            continue
+        if not in_section or not s or s.startswith((';', '#')) or '=' not in s:
+            continue
+        k, v = s.split('=', 1)
+        if k.strip().lower() == key_name.lower():
+            return v.strip()
+    return None
+
+
+def _pick_obs_profile_dir(root, profile_dir_name=None):
+    profiles_root = Path(root) / 'basic' / 'profiles'
+    if profile_dir_name:
+        clean = str(profile_dir_name).strip().replace('/', '_').replace('\\', '_')
+        if clean:
+            return profiles_root / clean
+    for cfg_name in ('user.ini', 'global.ini'):
+        for key in ('ProfileDir', 'Profile'):
+            val = _read_ini_value(Path(root) / cfg_name, 'Basic', key)
+            if val:
+                clean = val.strip().replace('/', '_').replace('\\', '_')
+                cand = profiles_root / clean
+                if cand.is_dir() or key == 'ProfileDir':
+                    return cand
+    if profiles_root.is_dir():
+        try:
+            for item in sorted(profiles_root.iterdir()):
+                if item.is_dir() and (item / 'basic.ini').is_file():
+                    return item
+        except OSError:
+            pass
+    return profiles_root / 'Untitled'
+
+
+def _pick_h264_encoder(existing_enc):
+    raw = str(existing_enc or '').strip()
+    low = raw.lower()
+    if low and low != 'none' and not any(tok in low for tok in ('hevc', 'h265', 'av1')):
+        return raw
+    return 'obs_x264'
+
+
+def write_obs_center_bitrate_preset(config_dir=None, profile_dir_name=None, bitrate_kbps=3500):
+    """Write Advanced 720p30 CBR 3.5 Mbps H.264 Hybrid MP4 preset + recordEncoder.json for Center rigs."""
+    root = Path(config_dir) if config_dir else obs_studio_config_dir()
+    if root is None:
+        return dict(updated=False, path='', encoder='')
+    profile_dir = _pick_obs_profile_dir(root, profile_dir_name=profile_dir_name)
+    basic_ini = profile_dir / 'basic.ini'
+    existing_enc = _read_ini_value(basic_ini, 'AdvOut', 'RecEncoder')
+    rec_encoder = _pick_h264_encoder(existing_enc)
+
+    basic_updates = {
+        'Output': {'Mode': 'Advanced'},
+        'AdvOut': {
+            'RecType': 'Standard',
+            'RecFormat2': 'hybrid_mp4',
+            'RecEncoder': rec_encoder,
+            'RecAudioEncoder': 'ffmpeg_aac',
+            'RecTracks': '1',
+            'RecRescale': 'false',
+            'Track1Bitrate': '128',
+        },
+        'Video': {
+            'BaseCX': '1920',
+            'BaseCY': '1080',
+            'OutputCX': '1280',
+            'OutputCY': '720',
+            'FPSType': '0',
+            'FPSCommon': '30',
+        },
+    }
+    ini_changed = _set_ini_values(basic_ini, basic_updates)
+
+    rec_enc_path = profile_dir / 'recordEncoder.json'
+    enc_payload = {
+        'rate_control': 'CBR',
+        'bitrate': int(bitrate_kbps),
+        'keyint_sec': 2,
+        'profile': 'high',
+    }
+    if 'x264' in rec_encoder.lower():
+        enc_payload['preset'] = 'veryfast'
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    enc_text = json.dumps(enc_payload, indent=4)
+    old_enc_text = ''
+    if rec_enc_path.is_file():
+        try:
+            old_enc_text = rec_enc_path.read_text(encoding='utf-8')
+        except OSError:
+            old_enc_text = ''
+    json_changed = old_enc_text != enc_text
+    if json_changed:
+        tmp = rec_enc_path.with_suffix('.tmp')
+        tmp.write_text(enc_text, encoding='utf-8')
+        tmp.replace(rec_enc_path)
+
+    return dict(
+        updated=bool(ini_changed or json_changed),
+        path=str(basic_ini),
+        encoder=rec_encoder,
+        bitrate=int(bitrate_kbps),
+    )
+
+
 def ensure_obs_first_run_ready(config_dir=None):
-    """Ensure OBS skips its first-run Auto-Configuration Wizard, enables system tray, and seeds 720p30 Small basic.ini."""
+    """Ensure OBS skips its first-run Auto-Configuration Wizard, enables system tray, and seeds 720p30 CBR 3.5M basic.ini."""
     root = Path(config_dir) if config_dir else obs_studio_config_dir()
     if root is None:
         return dict(updated=False, paths=[])
@@ -117,21 +312,9 @@ def ensure_obs_first_run_ready(config_dir=None):
         except OSError:
             has_any_profile_ini = False
     if not has_any_profile_ini:
-        basic_ini = profiles_root / 'Untitled' / 'basic.ini'
-        basic_defaults = {
-            'Output': {'Mode': 'Simple'},
-            'SimpleOutput': {'RecFormat2': 'hybrid_mp4', 'RecQuality': 'Small'},
-            'Video': {
-                'BaseCX': '1920',
-                'BaseCY': '1080',
-                'OutputCX': '1280',
-                'OutputCY': '720',
-                'FPSType': '0',
-                'FPSCommon': '30',
-            },
-        }
-        if _ensure_ini_defaults(basic_ini, basic_defaults):
-            updated_paths.append(str(basic_ini))
+        preset = write_obs_center_bitrate_preset(config_dir=root, profile_dir_name='Untitled')
+        if preset.get('updated') and preset.get('path'):
+            updated_paths.append(preset['path'])
 
     return dict(updated=bool(updated_paths), paths=updated_paths)
 
@@ -307,6 +490,30 @@ def is_obs_running():
         except Exception:
             continue
     return False
+
+
+def stop_obs_gracefully(timeout=6.0):
+    """Close running OBS process cleanly on Windows so updated profile INI / recordEncoder.json can reload."""
+    if os.name != 'nt' or not is_obs_running():
+        return True
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    for image in ('obs64.exe', 'obs32.exe'):
+        try:
+            subprocess.run(
+                ['taskkill', '/IM', image],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                creationflags=flags,
+            )
+        except Exception:
+            pass
+    deadline = time.monotonic() + float(timeout)
+    while time.monotonic() < deadline:
+        if not is_obs_running():
+            return True
+        time.sleep(0.25)
+    return not is_obs_running()
 
 
 def launch_obs_background(custom_path='', port=4455):

@@ -9,7 +9,7 @@ import time
 import uuid
 
 from sims.schema import SIM_FH6, SIM_IRACING
-from win_autostart import read_obs_websocket_config
+from win_autostart import read_obs_websocket_config, write_obs_center_bitrate_preset
 
 CAPTURE_INPUT_KINDS = frozenset({
     'game_capture',
@@ -615,31 +615,59 @@ class OBS:
             raise ValueError('Detén la grabación activa en OBS antes de cambiar su configuración')
 
     def apply_recommended_output(self, target_720p30=False):
-        """Configure Hybrid MP4 (and compact 720p 30fps output when streaming_preset/target_720p30)."""
+        """Configure Hybrid MP4 (and controlled 720p 30fps 3.5 Mbps CBR H.264 output when target_720p30)."""
         if not self.ws:
             raise ValueError('OBS desconectado')
         self._ensure_not_recording()
         output_mode = str(self._profile_param('Output', 'Mode') or 'Simple')
-        if output_mode.lower() == 'advanced':
+        if target_720p30:
+            if output_mode.lower() != 'advanced':
+                try:
+                    self.request('SetProfileParameter', dict(
+                        parameterCategory='Output', parameterName='Mode', parameterValue='Advanced',
+                    ))
+                except Exception:
+                    pass
+            cur_enc = str(self._profile_param('AdvOut', 'RecEncoder') or '')
+            low_enc = cur_enc.strip().lower()
+            target_enc = cur_enc.strip() if (low_enc and low_enc != 'none' and not _is_non_h264(low_enc)) else 'obs_x264'
+            for pname, pval in (
+                ('RecType', 'Standard'),
+                ('RecFormat2', 'hybrid_mp4'),
+                ('RecEncoder', target_enc),
+                ('RecAudioEncoder', 'ffmpeg_aac'),
+                ('RecTracks', '1'),
+                ('RecRescale', 'false'),
+                ('Track1Bitrate', '128'),
+            ):
+                try:
+                    self.request('SetProfileParameter', dict(
+                        parameterCategory='AdvOut', parameterName=pname, parameterValue=pval,
+                    ))
+                except Exception:
+                    pass
+            profile_name = None
+            try:
+                profile_name = self.request('GetProfileList').get('currentProfileName')
+            except Exception:
+                pass
+            try:
+                write_obs_center_bitrate_preset(profile_dir_name=profile_name)
+            except Exception:
+                pass
+        elif output_mode.lower() == 'advanced':
             rec_type = str(self._profile_param('AdvOut', 'RecType') or 'Standard')
             if rec_type.lower() == 'ffmpeg':
                 raise ValueError('Cambia Tipo de grabación a Estándar en OBS (Ajustes → Salida → Grabación).')
             self.request('SetProfileParameter', dict(
                 parameterCategory='AdvOut', parameterName='RecFormat2', parameterValue='hybrid_mp4',
             ))
-            if target_720p30:
-                try:
-                    self.request('SetProfileParameter', dict(
-                        parameterCategory='AdvOut', parameterName='RecRescale', parameterValue='false',
-                    ))
-                except Exception:
-                    pass
         else:
             self.request('SetProfileParameter', dict(
                 parameterCategory='SimpleOutput', parameterName='RecFormat2', parameterValue='hybrid_mp4',
             ))
             rec_quality = str(self._profile_param('SimpleOutput', 'RecQuality') or 'Stream')
-            if rec_quality.lower() == 'stream' or target_720p30:
+            if rec_quality.lower() == 'stream':
                 self.request('SetProfileParameter', dict(
                     parameterCategory='SimpleOutput', parameterName='RecQuality', parameterValue='Small',
                 ))

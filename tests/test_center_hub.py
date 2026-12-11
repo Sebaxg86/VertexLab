@@ -520,6 +520,34 @@ class CenterHubSyncTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_heartbeat_clears_transient_dns_error_without_erasing_sync_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = ConnectConfig(root / 'connect.json', root / 'sessions')
+            cfg.save(hubEnabled=True, hubUrl='https://hub.example.test')
+            cfg.hub_token = lambda: 'lcpc_rig_' + '0' * 40
+            hub = CenterHubSync(cfg, root / 'sessions', status_provider=lambda: {})
+
+            def fake_req(method, url, token, payload=None, timeout=20.0):
+                if getattr(fake_req, 'fail_hb', False):
+                    raise OSError('<urlopen error [Errno 11001] getaddrinfo failed>')
+                return {'ok': True, 'active_pilot_name': 'Luis'}
+
+            hub._request_json = fake_req
+            fake_req.fail_hb = True
+            self.assertIsNone(hub.send_heartbeat())
+            self.assertIn('11001', hub.state()['lastError'])
+
+            # Recovering heartbeat clears transient DNS error when there is no sync error.
+            fake_req.fail_hb = False
+            self.assertIsNotNone(hub.send_heartbeat())
+            self.assertIsNone(hub.state()['lastError'])
+
+            # Sync error remains visible even after heartbeats succeed.
+            hub._sync_error = 'HTTP 413: too large'
+            self.assertIsNotNone(hub.send_heartbeat())
+            self.assertEqual(hub.state()['lastError'], 'HTTP 413: too large')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -21,9 +21,11 @@ from win_autostart import (
     is_startup_enabled,
     launch_obs_background,
     set_startup_enabled,
+    stop_obs_gracefully,
+    write_obs_center_bitrate_preset,
 )
 
-CENTER_OBS_STREAMING_PRESET = '720p30-center-v2'
+CENTER_OBS_STREAMING_PRESET = '720p30-cbr3500-v3'
 
 
 class ConnectRuntime(Runtime):
@@ -138,6 +140,8 @@ class ConnectRuntime(Runtime):
         if not auto_cfg and not fix:
             return
         try:
+            prev_setup = self._refresh_obs_setup() or {}
+            prev_mode = str(prev_setup.get('outputMode') or '')
             changes = dict(obsStreamingPresetVersion=CENTER_OBS_STREAMING_PRESET)
             if auto_cfg:
                 res = auto_cfg(SIM_IRACING)
@@ -152,7 +156,21 @@ class ConnectRuntime(Runtime):
             self.config.save(**changes)
             if 'obsSceneIracing' in changes:
                 self._sync_obs_scenes()
-            logging.info('Applied Center OBS zero-config 720p 30fps + scene center preset')
+            logging.info('Applied Center OBS zero-config 720p 30fps CBR 3.5M + scene center preset')
+            if (
+                os.name == 'nt'
+                and prev_mode
+                and prev_mode.lower() != 'advanced'
+                and self.config.values.get('autoLaunchObs')
+                and hasattr(obs, 'disconnect')
+            ):
+                obs.disconnect()
+                if stop_obs_gracefully():
+                    try:
+                        write_obs_center_bitrate_preset(profile_dir_name=prev_setup.get('profile'))
+                    except Exception:
+                        pass
+                    self._try_launch_obs_background(force=True)
         except Exception as err:
             logging.warning('Could not apply Center OBS preset: %r', err)
 

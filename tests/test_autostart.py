@@ -153,6 +153,7 @@ class WinAutostartTests(unittest.TestCase):
             self.assertEqual(win_autostart.read_obs_websocket_config(config_path=cfg_path), (False, '', 4455))
 
     def test_ensure_obs_first_run_ready_seeds_user_and_global_ini_without_overwriting_existing(self):
+        import json
         with tempfile.TemporaryDirectory() as tmp:
             obs_dir = Path(tmp) / 'obs-studio'
             res = win_autostart.ensure_obs_first_run_ready(config_dir=obs_dir)
@@ -163,11 +164,17 @@ class WinAutostartTests(unittest.TestCase):
                 self.assertIn('[General]\nFirstRun=true', text)
                 self.assertIn('[BasicWindow]\nSysTrayEnabled=true', text)
             basic_text = (obs_dir / 'basic' / 'profiles' / 'Untitled' / 'basic.ini').read_text(encoding='utf-8')
+            self.assertIn('Mode=Advanced', basic_text)
             self.assertIn('RecFormat2=hybrid_mp4', basic_text)
-            self.assertIn('RecQuality=Small', basic_text)
+            self.assertIn('RecEncoder=obs_x264', basic_text)
+            self.assertIn('Track1Bitrate=128', basic_text)
             self.assertIn('OutputCX=1280', basic_text)
             self.assertIn('OutputCY=720', basic_text)
             self.assertIn('FPSCommon=30', basic_text)
+            enc_json = json.loads((obs_dir / 'basic' / 'profiles' / 'Untitled' / 'recordEncoder.json').read_text(encoding='utf-8'))
+            self.assertEqual(enc_json['rate_control'], 'CBR')
+            self.assertEqual(enc_json['bitrate'], 3500)
+            self.assertEqual(enc_json['keyint_sec'], 2)
 
             # Existing custom values and other sections stay untouched; missing keys are added cleanly.
             (obs_dir / 'user.ini').write_text(

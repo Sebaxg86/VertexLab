@@ -158,7 +158,7 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.12',
+        agent_version='0.3.13',
         heartbeat_interval=30.0,
         http_opener=None,
     ):
@@ -178,7 +178,8 @@ class CenterHubSync:
 
         self._last_heartbeat_at = None
         self._last_sync_at = None
-        self._last_error = None
+        self._heartbeat_error = None
+        self._sync_error = None
         self._active_pilot_name = None
         self._queue = self._load_queue()
 
@@ -227,6 +228,10 @@ class CenterHubSync:
             self._hb_thread.join(timeout=1.5)
         if self._worker_thread and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=1.5)
+
+    @property
+    def _last_error(self):
+        return self._sync_error or self._heartbeat_error
 
     def state(self):
         with self._lock:
@@ -416,7 +421,7 @@ class CenterHubSync:
         connect_info = runtime_status.get('connect') if isinstance(runtime_status.get('connect'), dict) else {}
         with self._lock:
             queue_depth = len(self._queue)
-            last_error = self._last_error
+            last_error = self._sync_error or self._heartbeat_error
 
         payload = {
             'agent_version': self.agent_version,
@@ -431,12 +436,11 @@ class CenterHubSync:
             with self._lock:
                 self._last_heartbeat_at = datetime.now(timezone.utc).isoformat()
                 self._active_pilot_name = res.get('active_pilot_name') if isinstance(res, dict) else None
-                if self._last_error and not self._queue and 'HTTP' in self._last_error:
-                    self._last_error = None
+                self._heartbeat_error = None
             return res
         except Exception as err:
             with self._lock:
-                self._last_error = str(err)[:240]
+                self._heartbeat_error = str(err)[:240]
             return None
 
     def sync_one(self, item):
@@ -542,7 +546,7 @@ class CenterHubSync:
 
         with self._lock:
             self._last_sync_at = datetime.now(timezone.utc).isoformat()
-            self._last_error = None
+            self._sync_error = None
         return {'status': 'synced', 'session_id': session_id}
 
     def process_pending_once(self):
@@ -564,7 +568,7 @@ class CenterHubSync:
             return True
         except _PermanentHttpError as err:
             with self._lock:
-                self._last_error = str(err)[:240]
+                self._sync_error = str(err)[:240]
                 self._queue = [row for row in self._queue if row.get('external_session_id') != sid]
                 self._save_queue_locked()
             return False
@@ -572,7 +576,7 @@ class CenterHubSync:
             attempts = int(item.get('attempts') or 0) + 1
             delay = min(300.0, 5.0 * (2 ** min(attempts - 1, 6)))
             with self._lock:
-                self._last_error = str(err)[:240]
+                self._sync_error = str(err)[:240]
                 for row in self._queue:
                     if row.get('external_session_id') == sid:
                         row['attempts'] = attempts
