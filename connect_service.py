@@ -23,7 +23,7 @@ from win_autostart import (
     set_startup_enabled,
 )
 
-CENTER_OBS_STREAMING_PRESET = '720p30-v1'
+CENTER_OBS_STREAMING_PRESET = '720p30-center-v2'
 
 
 class ConnectRuntime(Runtime):
@@ -132,18 +132,28 @@ class ConnectRuntime(Runtime):
             return
         if getattr(obs, 'owned', False) or getattr(obs, 'external_recording', False):
             return
+        auto_cfg = getattr(obs, 'auto_configure_center', None)
         fix = getattr(obs, 'apply_recommended_output', None)
-        if not fix:
+        if not auto_cfg and not fix:
             return
         try:
-            try:
-                fix(target_720p30=True)
-            except TypeError:
-                fix()
-            self.config.save(obsStreamingPresetVersion=CENTER_OBS_STREAMING_PRESET)
-            logging.info('Applied Center OBS 720p 30fps Hybrid MP4 preset')
+            changes = dict(obsStreamingPresetVersion=CENTER_OBS_STREAMING_PRESET)
+            if auto_cfg:
+                res = auto_cfg(SIM_IRACING)
+                scene_name = (res or {}).get('sceneName')
+                if scene_name and not self.config.values.get('obsSceneIracing'):
+                    changes['obsSceneIracing'] = scene_name
+            else:
+                try:
+                    fix(target_720p30=True)
+                except TypeError:
+                    fix()
+            self.config.save(**changes)
+            if 'obsSceneIracing' in changes:
+                self._sync_obs_scenes()
+            logging.info('Applied Center OBS zero-config 720p 30fps + scene center preset')
         except Exception as err:
-            logging.warning('Could not apply Center OBS 720p 30fps preset: %r', err)
+            logging.warning('Could not apply Center OBS preset: %r', err)
 
     def _iracing_ini_status(self, force=False):
         ini_path = default_iracing_app_ini(telemetry_dir=self.config.values.get('iracingTelemetryDir') or None)
@@ -172,7 +182,10 @@ class ConnectRuntime(Runtime):
             return None
         self._last_obs_launch_at = now
         try:
-            res = launch_obs_background(self.config.values.get('obsExecutablePath', ''))
+            res = launch_obs_background(
+                self.config.values.get('obsExecutablePath', ''),
+                port=self.config.values.get('obsPort', 4455),
+            )
             if res.get('launched'):
                 logging.info('Launched OBS silently in background: %s', res.get('path'))
             return res
@@ -476,6 +489,33 @@ class ConnectRuntime(Runtime):
                 else:
                     setup = inspect()
                 return {'ok': True, 'setup': setup}
+            elif name == 'connect/obs-autoconfig':
+                if not (r.obs.enabled and r.obs.ws is not None):
+                    raise ValueError('Conecta OBS primero')
+                target_sim = str(body.get('sim') or self.config.values.get('simSource', SIM_IRACING))
+                if target_sim not in (SIM_IRACING, SIM_FH6):
+                    target_sim = SIM_IRACING
+                auto_cfg = getattr(r.obs, 'auto_configure_center', None)
+                if auto_cfg:
+                    res = auto_cfg(target_sim)
+                    scene_name = res.get('sceneName')
+                    changes = dict(obsStreamingPresetVersion=CENTER_OBS_STREAMING_PRESET)
+                    if scene_name:
+                        if target_sim == SIM_IRACING:
+                            changes['obsSceneIracing'] = scene_name
+                        else:
+                            changes['obsSceneFh6'] = scene_name
+                    self.config.save(**changes)
+                    self._sync_obs_scenes()
+                    return {
+                        'ok': True,
+                        'sceneName': scene_name,
+                        'alignedCount': res.get('alignedCount', 0),
+                        'setup': res.get('setup'),
+                    }
+                fix = getattr(r.obs, 'apply_recommended_output', None)
+                setup = fix(target_720p30=(self.edition == CENTER)) if fix else None
+                return {'ok': True, 'sceneName': None, 'alignedCount': 0, 'setup': setup}
             elif name == 'connect/obs-fix-output':
                 if not (r.obs.enabled and r.obs.ws is not None):
                     raise ValueError('Conecta OBS primero')

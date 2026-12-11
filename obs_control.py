@@ -640,8 +640,13 @@ class OBS:
                 cur_video = self.request('GetVideoSettings')
             except Exception:
                 pass
-            base_w = int(cur_video.get('baseWidth') or cur_video.get('outputWidth') or 1920)
-            base_h = int(cur_video.get('baseHeight') or cur_video.get('outputHeight') or 1080)
+            raw_base_w = int(cur_video.get('baseWidth') or cur_video.get('outputWidth') or 0)
+            raw_base_h = int(cur_video.get('baseHeight') or cur_video.get('outputHeight') or 0)
+            # Collapse triple-screen / ultrawide canvases (e.g. 5760x1080) to 16:9 1920x1080 so the center monitor fills 720p.
+            if not raw_base_w or not raw_base_h or raw_base_w > raw_base_h * 2.2:
+                base_w, base_h = 1920, 1080
+            else:
+                base_w, base_h = raw_base_w, raw_base_h
             self.request('SetVideoSettings', dict(
                 baseWidth=base_w,
                 baseHeight=base_h,
@@ -651,6 +656,54 @@ class OBS:
                 fpsDenominator=1,
             ))
         return self.inspect_setup(streaming_preset=target_720p30)
+
+    def align_scene_capture(self, scene_name=None):
+        """Center capture sources vertically/horizontally to crop triple-screen setups to the middle 16:9 display."""
+        if not self.ws:
+            raise ValueError('OBS desconectado')
+        target_scene = str(scene_name or '').strip()
+        if not target_scene:
+            target_scene = str(self.request('GetCurrentProgramScene').get('currentProgramSceneName') or '').strip()
+        if not target_scene:
+            return 0
+        cur_video = {}
+        try:
+            cur_video = self.request('GetVideoSettings')
+        except Exception:
+            pass
+        base_w = int(cur_video.get('baseWidth') or cur_video.get('outputWidth') or 1920)
+        base_h = int(cur_video.get('baseHeight') or cur_video.get('outputHeight') or 1080)
+        if base_w <= 0 or base_h <= 0 or base_w > base_h * 2.2:
+            base_w, base_h = 1920, 1080
+
+        items = self.request('GetSceneItemList', dict(sceneName=target_scene)).get('sceneItems') or []
+        aligned = 0
+        for item in items:
+            if str(item.get('inputKind') or '') not in CAPTURE_INPUT_KINDS:
+                continue
+            item_id = item.get('sceneItemId')
+            if item_id is None:
+                continue
+            self.request('SetSceneItemTransform', dict(
+                sceneName=target_scene,
+                sceneItemId=int(item_id),
+                sceneItemTransform=dict(
+                    alignment=5,
+                    positionX=0.0,
+                    positionY=0.0,
+                    boundsType='OBS_BOUNDS_SCALE_OUTER',
+                    boundsAlignment=0,
+                    boundsWidth=float(base_w),
+                    boundsHeight=float(base_h),
+                    rotation=0.0,
+                    cropLeft=0,
+                    cropRight=0,
+                    cropTop=0,
+                    cropBottom=0,
+                ),
+            ))
+            aligned += 1
+        return aligned
 
     def create_sim_scene(self, sim_id):
         """Explicit user action: non-destructively create/complete a VertexLab game-capture scene."""
@@ -724,8 +777,33 @@ class OBS:
                 pass
 
         self.request('SetCurrentProgramScene', dict(sceneName=scene_name))
+        try:
+            self.align_scene_capture(scene_name)
+        except Exception:
+            pass
         setup = self.inspect_setup()
         return dict(sceneName=scene_name, setup=setup)
+
+    def auto_configure_center(self, sim_id=SIM_IRACING):
+        """One-step zero-config OBS setup for LCPC rigs: 720p30 + Hybrid MP4 + capture scene + triple-screen center."""
+        if not self.ws:
+            raise ValueError('OBS desconectado')
+        if sim_id not in SIM_CAPTURE_PRESETS:
+            sim_id = SIM_IRACING
+        self._ensure_not_recording()
+        setup = self.apply_recommended_output(target_720p30=True)
+        suggested = (setup.get('suggestedScenes') or {}).get(sim_id)
+        if suggested:
+            scene_name = suggested
+            self.request('SetCurrentProgramScene', dict(sceneName=scene_name))
+            aligned = self.align_scene_capture(scene_name)
+            setup = self.inspect_setup(streaming_preset=True)
+        else:
+            created = self.create_sim_scene(sim_id)
+            scene_name = created['sceneName']
+            aligned = self.align_scene_capture(scene_name)
+            setup = self.inspect_setup(streaming_preset=True)
+        return dict(sceneName=scene_name, alignedCount=aligned, setup=setup)
 
     def set_current_scene(self, scene_name):
         if not self.ws:

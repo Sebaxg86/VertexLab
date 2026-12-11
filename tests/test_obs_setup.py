@@ -19,6 +19,7 @@ class MockObsV5Socket:
         self.scenes = list(scenes if scenes is not None else [current_scene])
         self.scene_items = {k: list(v) for k, v in (scene_items or {}).items()}
         self.input_settings = dict(input_settings or {})
+        self.item_transforms = {}
         self.current_scene = current_scene
         self.active = active
         self.paused = False
@@ -114,11 +115,16 @@ class MockObsV5Socket:
             ikind = rdata['inputKind']
             isettings = dict(rdata.get('inputSettings') or {})
             enabled = bool(rdata.get('sceneItemEnabled', True))
-            self.scene_items.setdefault(sname, []).append(
-                dict(sourceName=iname, inputKind=ikind, sceneItemEnabled=enabled)
+            item_id = len(self.scene_items.setdefault(sname, [])) + 1
+            self.scene_items[sname].append(
+                dict(sceneItemId=item_id, sourceName=iname, inputKind=ikind, sceneItemEnabled=enabled)
             )
             self.input_settings[iname] = isettings
-            resp = dict(sceneItemId=len(self.scene_items[sname]))
+            resp = dict(sceneItemId=item_id)
+        elif rtype == 'SetSceneItemTransform':
+            key = (rdata.get('sceneName'), int(rdata.get('sceneItemId', 0)))
+            self.item_transforms[key] = dict(rdata.get('sceneItemTransform') or {})
+            resp = {}
         else:
             ok = False
             comment = f'Unhandled {rtype}'
@@ -329,6 +335,47 @@ class ObsSetupTests(unittest.TestCase):
                 finally:
                     runtime.hub_sync = MagicMock() if runtime.hub_sync is None else runtime.hub_sync
                     runtime.close()
+
+    def test_auto_configure_center_fixes_triple_screen_canvas_creates_scene_and_centers_capture(self):
+        fake = MockObsV5Socket(
+            profile_params={
+                ('Output', 'Mode'): 'Simple',
+                ('SimpleOutput', 'RecFormat2'): 'mkv',
+                ('SimpleOutput', 'RecQuality'): 'Stream',
+                ('SimpleOutput', 'RecEncoder'): 'nvenc',
+            },
+            scenes=['Escena'],
+            current_scene='Escena',
+            scene_items={'Escena': []},
+        )
+        # Triple-screen iRacing canvas (5760x1080)
+        fake.video_settings = dict(
+            baseWidth=5760,
+            baseHeight=1080,
+            outputWidth=5760,
+            outputHeight=1080,
+            fpsNumerator=60,
+            fpsDenominator=1,
+        )
+        obs = self._connect(fake)
+        res = obs.auto_configure_center(SIM_IRACING)
+        self.assertEqual(res['sceneName'], 'VertexLab · iRacing')
+        self.assertEqual(res['alignedCount'], 1)
+        self.assertEqual(fake.video_settings['baseWidth'], 1920)
+        self.assertEqual(fake.video_settings['baseHeight'], 1080)
+        self.assertEqual(fake.video_settings['outputWidth'], 1280)
+        self.assertEqual(fake.video_settings['outputHeight'], 720)
+        self.assertEqual(fake.video_settings['fpsNumerator'], 30)
+        self.assertTrue(res['setup']['allOk'])
+        self.assertIn(('VertexLab · iRacing', 1), fake.item_transforms)
+        tx = fake.item_transforms[('VertexLab · iRacing', 1)]
+        self.assertEqual(tx['alignment'], 5)
+        self.assertEqual(tx['boundsType'], 'OBS_BOUNDS_SCALE_OUTER')
+        self.assertEqual(tx['boundsAlignment'], 0)
+        self.assertEqual(tx['boundsWidth'], 1920.0)
+        self.assertEqual(tx['boundsHeight'], 1080.0)
+        self.assertEqual(tx['positionX'], 0.0)
+        self.assertEqual(tx['positionY'], 0.0)
 
 
 if __name__ == '__main__':

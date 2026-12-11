@@ -1,10 +1,49 @@
 """Windows startup Run registry helpers and silent background OBS launcher."""
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 RUN_SUBKEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
+
+
+def obs_websocket_config_path():
+    if os.name != 'nt':
+        return None
+    appdata = os.environ.get('APPDATA')
+    base = Path(appdata) if appdata else (Path.home() / 'AppData' / 'Roaming')
+    return base / 'obs-studio' / 'plugin_config' / 'obs-websocket' / 'config.json'
+
+
+def ensure_obs_websocket_enabled(port=4455, config_path=None):
+    """Enable obs-websocket v5 server silently in OBS's config before launching OBS."""
+    target = Path(config_path) if config_path else obs_websocket_config_path()
+    if target is None:
+        return dict(updated=False, enabled=False, path='')
+    if config_path is None and is_obs_running():
+        return dict(updated=False, enabled=True, alreadyRunning=True, path=str(target))
+    data = {}
+    if target.exists():
+        try:
+            loaded = json.loads(target.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError):
+            data = {}
+    if data.get('server_enabled') is True:
+        return dict(updated=False, enabled=True, path=str(target))
+    data['server_enabled'] = True
+    data['server_port'] = int(data.get('server_port') or port or 4455)
+    data.setdefault('auth_required', False)
+    data.setdefault('server_password', '')
+    data['alerts_enabled'] = False
+    data['first_load'] = False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix('.tmp')
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(target)
+    return dict(updated=True, enabled=True, path=str(target), port=data['server_port'])
 
 
 def startup_registry_name(edition):
@@ -132,13 +171,17 @@ def is_obs_running():
     return False
 
 
-def launch_obs_background(custom_path=''):
+def launch_obs_background(custom_path='', port=4455):
     if is_obs_running():
         exe = find_obs_executable(custom_path=custom_path)
         return dict(launched=False, alreadyRunning=True, path=str(exe) if exe else '')
     exe = find_obs_executable(custom_path=custom_path)
     if not exe:
         return dict(launched=False, alreadyRunning=False, path='')
+    try:
+        ensure_obs_websocket_enabled(port=port)
+    except OSError:
+        pass
     flags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     subprocess.Popen(
         [str(exe), '--minimize-to-tray', '--disable-shutdown-check'],

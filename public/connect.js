@@ -145,7 +145,12 @@ function renderObsChecklist(c,only,locked){
  const createBtn=el('modal-create-scene');
  createBtn.hidden=!(state.obs.connected&&!state.obs.externalRecording);
  createBtn.disabled=locked;
- createBtn.textContent=modalSceneFeedback||(isFh6?'+ Crear escena Forza en OBS':'+ Crear escena iRacing en OBS');
+ createBtn.textContent=modalSceneFeedback||'Auto-configurar y centrar OBS';
+
+ const autoCfgBtn=el('obs-autoconfig-btn');
+ autoCfgBtn.hidden=only||!(state.obs.connected&&!state.obs.externalRecording);
+ autoCfgBtn.disabled=locked;
+ autoCfgBtn.textContent=modalSceneFeedback||'Auto-configurar y centrar OBS';
 
  const confirmBtn=el('confirm-obs-modal');
  if(quickMode){
@@ -403,12 +408,15 @@ for(const input of document.querySelectorAll('[data-obs-check]')){
   render();
  };
 }
-el('modal-create-scene').onclick=action(async()=>{
+async function runObsAutoConfig(){
  const simSource=activeUiSim(state?.connect);
- const res=await request('connect/obs-scene',{action:'create',sim:simSource});
- const createdName=res?.created?.[simSource]||'VertexLab';
- modalSceneFeedback=`Escena "${createdName}" creada ✓`;
-});
+ const res=await request('connect/obs-autoconfig',{sim:simSource});
+ const createdName=res?.sceneName||'VertexLab';
+ obsChecks={scene:true,format:true,encoder:true,video:true};
+ modalSceneFeedback=`"${createdName}" centrada y lista ✓`;
+}
+el('modal-create-scene').onclick=action(runObsAutoConfig);
+el('obs-autoconfig-btn').onclick=action(runObsAutoConfig);
 for(const id of ['obs-port','obs-password'])el(id).oninput=()=>{obsVerified=false;render();};
 el('telemetry-only').onchange=action(async()=>{
  if(quickMode){

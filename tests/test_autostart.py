@@ -106,6 +106,29 @@ class WinAutostartTests(unittest.TestCase):
                 finally:
                     runtime.close()
 
+    def test_ensure_obs_websocket_enabled_creates_and_preserves_existing(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / 'obs-websocket' / 'config.json'
+            created = win_autostart.ensure_obs_websocket_enabled(port=4455, config_path=cfg_path)
+            self.assertTrue(created['updated'])
+            self.assertTrue(created['enabled'])
+            saved = json.loads(cfg_path.read_text(encoding='utf-8'))
+            self.assertTrue(saved['server_enabled'])
+            self.assertEqual(saved['server_port'], 4455)
+            self.assertFalse(saved['auth_required'])
+            self.assertFalse(saved['alerts_enabled'])
+
+            # Custom enabled config stays untouched.
+            saved['server_port'] = 4466
+            saved['server_password'] = 'keepme'
+            cfg_path.write_text(json.dumps(saved), encoding='utf-8')
+            second = win_autostart.ensure_obs_websocket_enabled(port=4455, config_path=cfg_path)
+            self.assertFalse(second['updated'])
+            after = json.loads(cfg_path.read_text(encoding='utf-8'))
+            self.assertEqual(after['server_port'], 4466)
+            self.assertEqual(after['server_password'], 'keepme')
+
 
 if __name__ == '__main__':
     unittest.main()
