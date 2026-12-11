@@ -9,6 +9,7 @@ import time
 import uuid
 
 from sims.schema import SIM_FH6, SIM_IRACING
+from win_autostart import read_obs_websocket_config
 
 CAPTURE_INPUT_KINDS = frozenset({
     'game_capture',
@@ -301,6 +302,14 @@ class OBS:
                     self.disconnect()
                     connected_host = self._connect_once(self.port, trimmed)
                     used_password = trimmed
+                elif stage == 'identify' and auth_required and not trimmed:
+                    _, local_pwd, _ = read_obs_websocket_config()
+                    if local_pwd:
+                        self.disconnect()
+                        connected_host = self._connect_once(self.port, local_pwd)
+                        used_password = local_pwd
+                    else:
+                        raise
                 else:
                     raise
             self.host = connected_host
@@ -921,7 +930,22 @@ class OBS:
         self.owned = True
         self.external_recording = False
         self.external_paused = False
-        return self.settled_anchor(self.wait_state(True, False, 'OBS no confirmó el inicio de la grabación'))
+        try:
+            anchor = self.wait_state(True, False, 'OBS no confirmó el inicio de la grabación', timeout=10.0)
+            return self.settled_anchor(anchor)
+        except Exception:
+            self.owned = False
+            try:
+                status = self.request('GetRecordStatus')
+                self._update_record_state(status)
+                if status.get('outputActive'):
+                    self.request('StopRecord')
+                    self.wait_state(False, message='OBS no confirmó la finalización', timeout=5.0)
+                    self.external_recording = False
+                    self.external_paused = False
+            except Exception:
+                pass
+            raise
 
     def pause(self):
         if not self.owned:

@@ -158,7 +158,7 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.11',
+        agent_version='0.3.12',
         heartbeat_interval=30.0,
         http_opener=None,
     ):
@@ -431,7 +431,7 @@ class CenterHubSync:
             with self._lock:
                 self._last_heartbeat_at = datetime.now(timezone.utc).isoformat()
                 self._active_pilot_name = res.get('active_pilot_name') if isinstance(res, dict) else None
-                if self._last_error and 'HTTP' in self._last_error:
+                if self._last_error and not self._queue and 'HTTP' in self._last_error:
                     self._last_error = None
             return res
         except Exception as err:

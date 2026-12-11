@@ -92,7 +92,7 @@ def _ensure_ini_defaults(path, defaults):
 
 
 def ensure_obs_first_run_ready(config_dir=None):
-    """Ensure OBS skips its first-run Auto-Configuration Wizard and enables system tray before first launch."""
+    """Ensure OBS skips its first-run Auto-Configuration Wizard, enables system tray, and seeds 720p30 Small basic.ini."""
     root = Path(config_dir) if config_dir else obs_studio_config_dir()
     if root is None:
         return dict(updated=False, paths=[])
@@ -100,6 +100,7 @@ def ensure_obs_first_run_ready(config_dir=None):
         return dict(updated=False, alreadyRunning=True, paths=[])
     defaults = {
         'General': {'FirstRun': 'true'},
+        'Basic': {'Profile': 'Untitled', 'ProfileDir': 'Untitled'},
         'BasicWindow': {'SysTrayEnabled': 'true'},
     }
     updated_paths = []
@@ -107,7 +108,49 @@ def ensure_obs_first_run_ready(config_dir=None):
         ini_path = root / filename
         if _ensure_ini_defaults(ini_path, defaults):
             updated_paths.append(str(ini_path))
+
+    profiles_root = root / 'basic' / 'profiles'
+    has_any_profile_ini = False
+    if profiles_root.is_dir():
+        try:
+            has_any_profile_ini = any((p / 'basic.ini').is_file() for p in profiles_root.iterdir() if p.is_dir())
+        except OSError:
+            has_any_profile_ini = False
+    if not has_any_profile_ini:
+        basic_ini = profiles_root / 'Untitled' / 'basic.ini'
+        basic_defaults = {
+            'Output': {'Mode': 'Simple'},
+            'SimpleOutput': {'RecFormat2': 'hybrid_mp4', 'RecQuality': 'Small'},
+            'Video': {
+                'BaseCX': '1920',
+                'BaseCY': '1080',
+                'OutputCX': '1280',
+                'OutputCY': '720',
+                'FPSType': '0',
+                'FPSCommon': '30',
+            },
+        }
+        if _ensure_ini_defaults(basic_ini, basic_defaults):
+            updated_paths.append(str(basic_ini))
+
     return dict(updated=bool(updated_paths), paths=updated_paths)
+
+
+def read_obs_websocket_config(config_path=None):
+    """Read (auth_required, server_password, server_port) from OBS obs-websocket config.json."""
+    target = Path(config_path) if config_path else obs_websocket_config_path()
+    if target is None or not target.exists():
+        return False, '', 4455
+    try:
+        loaded = json.loads(target.read_text(encoding='utf-8'))
+        if not isinstance(loaded, dict):
+            return False, '', 4455
+        auth_req = bool(loaded.get('auth_required', False))
+        pwd = str(loaded.get('server_password') or '')
+        port = int(loaded.get('server_port') or 4455)
+        return auth_req, pwd, port
+    except (OSError, ValueError, TypeError):
+        return False, '', 4455
 
 
 def ensure_obs_websocket_enabled(port=4455, config_path=None):
@@ -129,8 +172,9 @@ def ensure_obs_websocket_enabled(port=4455, config_path=None):
         return dict(updated=False, enabled=True, path=str(target))
     data['server_enabled'] = True
     data['server_port'] = int(data.get('server_port') or port or 4455)
-    data.setdefault('auth_required', False)
-    data.setdefault('server_password', '')
+    # Override OBS's default generated auth_required=true/random password when enabling cleanly.
+    data['auth_required'] = False
+    data['server_password'] = ''
     data['alerts_enabled'] = False
     data['first_load'] = False
     target.parent.mkdir(parents=True, exist_ok=True)

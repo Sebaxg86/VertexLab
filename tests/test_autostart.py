@@ -133,16 +133,41 @@ class WinAutostartTests(unittest.TestCase):
             self.assertEqual(after['server_port'], 4466)
             self.assertEqual(after['server_password'], 'keepme')
 
+    def test_ensure_obs_websocket_enabled_clears_default_generated_password(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / 'obs-websocket' / 'config.json'
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(json.dumps({
+                'server_enabled': False,
+                'server_port': 4455,
+                'auth_required': True,
+                'server_password': 'RandomObsDefaultPassword123',
+            }), encoding='utf-8')
+            res = win_autostart.ensure_obs_websocket_enabled(port=4455, config_path=cfg_path)
+            self.assertTrue(res['updated'])
+            saved = json.loads(cfg_path.read_text(encoding='utf-8'))
+            self.assertTrue(saved['server_enabled'])
+            self.assertFalse(saved['auth_required'])
+            self.assertEqual(saved['server_password'], '')
+            self.assertEqual(win_autostart.read_obs_websocket_config(config_path=cfg_path), (False, '', 4455))
+
     def test_ensure_obs_first_run_ready_seeds_user_and_global_ini_without_overwriting_existing(self):
         with tempfile.TemporaryDirectory() as tmp:
             obs_dir = Path(tmp) / 'obs-studio'
             res = win_autostart.ensure_obs_first_run_ready(config_dir=obs_dir)
             self.assertTrue(res['updated'])
-            self.assertEqual(len(res['paths']), 2)
+            self.assertEqual(len(res['paths']), 3)
             for name in ('user.ini', 'global.ini'):
                 text = (obs_dir / name).read_text(encoding='utf-8')
                 self.assertIn('[General]\nFirstRun=true', text)
                 self.assertIn('[BasicWindow]\nSysTrayEnabled=true', text)
+            basic_text = (obs_dir / 'basic' / 'profiles' / 'Untitled' / 'basic.ini').read_text(encoding='utf-8')
+            self.assertIn('RecFormat2=hybrid_mp4', basic_text)
+            self.assertIn('RecQuality=Small', basic_text)
+            self.assertIn('OutputCX=1280', basic_text)
+            self.assertIn('OutputCY=720', basic_text)
+            self.assertIn('FPSCommon=30', basic_text)
 
             # Existing custom values and other sections stay untouched; missing keys are added cleanly.
             (obs_dir / 'user.ini').write_text(

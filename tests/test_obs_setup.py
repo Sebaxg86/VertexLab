@@ -377,6 +377,41 @@ class ObsSetupTests(unittest.TestCase):
         self.assertEqual(tx['positionX'], 0.0)
         self.assertEqual(tx['positionY'], 0.0)
 
+    def test_obs_start_resets_owned_if_wait_state_times_out(self):
+        fake = MockObsV5Socket(
+            profile_params={('Output', 'Mode'): 'Simple', ('SimpleOutput', 'RecFormat2'): 'hybrid_mp4'},
+            scenes=['Escena'],
+            current_scene='Escena',
+            active=False,
+        )
+        obs = self._connect(fake)
+        with patch.object(obs, 'wait_state', side_effect=ValueError('OBS no confirmó el inicio de la grabación')):
+            with self.assertRaises(ValueError):
+                obs.start()
+        self.assertFalse(obs.owned)
+        self.assertFalse(fake.active)
+
+    def test_obs_connect_falls_back_to_local_obs_websocket_password(self):
+        obs = OBS()
+        seen_passwords = []
+
+        def fake_connect_once(port, password):
+            seen_passwords.append(password)
+            if not password:
+                err = ValueError('OBS rechazó la autenticación')
+                err._obs_stage = 'identify'
+                err._obs_auth_required = True
+                raise err
+            obs.ws = object()
+            return '127.0.0.1'
+
+        with patch.object(obs, '_connect_once', side_effect=fake_connect_once), \
+             patch('obs_control.read_obs_websocket_config', return_value=(True, 'LocalSecret99', 4455)):
+            obs.connect(port=4455, password='')
+        self.assertEqual(seen_passwords, ['', 'LocalSecret99'])
+        self.assertEqual(obs.password, 'LocalSecret99')
+        self.assertTrue(obs.enabled)
+
 
 if __name__ == '__main__':
     unittest.main()
