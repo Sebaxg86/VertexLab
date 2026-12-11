@@ -23,6 +23,14 @@ class MockObsV5Socket:
         self.active = active
         self.paused = False
         self.input_kinds = ['game_capture', 'window_capture', 'wasapi_process_output_capture']
+        self.video_settings = dict(
+            baseWidth=1920,
+            baseHeight=1080,
+            outputWidth=1920,
+            outputHeight=1080,
+            fpsNumerator=60,
+            fpsDenominator=1,
+        )
 
     def send(self, raw):
         msg = json.loads(raw)
@@ -50,7 +58,12 @@ class MockObsV5Socket:
         elif rtype == 'GetVersion':
             resp = dict(obsVersion='32.0.2', obsWebSocketVersion='5.6.3')
         elif rtype == 'GetVideoSettings':
-            resp = dict(outputWidth=1920, outputHeight=1080, fpsNumerator=60, fpsDenominator=1)
+            resp = dict(self.video_settings)
+        elif rtype == 'SetVideoSettings':
+            for key in ('baseWidth', 'baseHeight', 'outputWidth', 'outputHeight', 'fpsNumerator', 'fpsDenominator'):
+                if key in rdata and rdata[key] is not None:
+                    self.video_settings[key] = rdata[key]
+            resp = {}
         elif rtype == 'GetProfileList':
             resp = dict(currentProfileName='Default', profiles=['Default'])
         elif rtype == 'GetProfileParameter':
@@ -223,6 +236,99 @@ class ObsSetupTests(unittest.TestCase):
             self.assertTrue(obs.owned)
             rec.finish('manual')
             self.assertFalse(obs.owned)
+
+    def test_center_streaming_preset_flags_1080p60_and_applies_720p30_preserving_canvas(self):
+        fake = MockObsV5Socket(
+            profile_params={
+                ('Output', 'Mode'): 'Simple',
+                ('SimpleOutput', 'RecFormat2'): 'hybrid_mp4',
+                ('SimpleOutput', 'RecQuality'): 'Large',
+                ('SimpleOutput', 'RecEncoder'): 'nvenc',
+            },
+            scenes=['VertexLab · iRacing'],
+            current_scene='VertexLab · iRacing',
+            scene_items={
+                'VertexLab · iRacing': [
+                    dict(sourceName='iRacingCap', inputKind='game_capture', sceneItemEnabled=True),
+                ],
+            },
+            input_settings={
+                'iRacingCap': {'capture_mode': 'window', 'window': 'iRacing.com Simulator:SimWinClass:iRacingSim64DX11.exe'},
+            },
+        )
+        obs = self._connect(fake)
+        before = obs.inspect_setup(streaming_preset=True)
+        by_id_before = {c['id']: c for c in before['checks']}
+        self.assertEqual(by_id_before['video']['status'], 'warn')
+        self.assertTrue(by_id_before['video']['fixable'])
+        self.assertTrue(before['canQuickFixOutput'])
+
+        after = obs.apply_recommended_output(target_720p30=True)
+        by_id_after = {c['id']: c for c in after['checks']}
+        self.assertEqual(by_id_after['video']['status'], 'ok')
+        self.assertFalse(by_id_after['video']['fixable'])
+        self.assertEqual(after['video']['width'], 1280)
+        self.assertEqual(after['video']['height'], 720)
+        self.assertEqual(after['video']['baseWidth'], 1920)
+        self.assertEqual(after['video']['baseHeight'], 1080)
+        self.assertEqual(after['video']['fps'], 30)
+        self.assertEqual(fake.profile_params[('SimpleOutput', 'RecFormat2')], 'hybrid_mp4')
+        self.assertEqual(fake.profile_params[('SimpleOutput', 'RecQuality')], 'Small')
+
+    def test_center_runtime_auto_applies_720p30_preset_once(self):
+        from unittest.mock import MagicMock
+        from connect_config import ConnectConfig
+        from connect_service import CENTER_OBS_STREAMING_PRESET, ConnectRuntime
+        from edition import CENTER
+
+        class FakeRuntimeOBS:
+            def __init__(self):
+                self.enabled = False
+                self.ws = None
+                self.owned = False
+                self.external_recording = False
+                self.error = None
+                self.sim_scenes = {}
+                self.apply_calls = []
+                self.inspect_calls = []
+
+            def connect(self, port=4455, password=''):
+                self.enabled = True
+                self.ws = object()
+
+            def disconnect(self):
+                self.ws = None
+
+            def inspect_setup(self, streaming_preset=False):
+                self.inspect_calls.append(streaming_preset)
+                return dict(allOk=True, hasErrors=False, checks=[])
+
+            def apply_recommended_output(self, target_720p30=False):
+                self.apply_calls.append(target_720p30)
+                return dict(allOk=True, hasErrors=False, checks=[])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConnectConfig(Path(tmp) / 'connect.json', Path(tmp) / 'sessions')
+            fake_obs = FakeRuntimeOBS()
+            with patch('connect_service.current_edition', return_value=CENTER), \
+                 patch('connect_service.protect_password', return_value='enc'), \
+                 patch('connect_config.protect_password', return_value=''):
+                runtime = ConnectRuntime(cfg, fake_obs)
+                try:
+                    runtime.command('connect/sim', {'simSource': 'iracing'})
+                    runtime.forza_confirmed = True
+                    runtime.iracing_confirmed = True
+                    runtime.command('connect/obs', {'port': 4455, 'password': 'pw'})
+                    self.assertEqual(fake_obs.apply_calls, [True])
+                    self.assertEqual(cfg.values['obsStreamingPresetVersion'], CENTER_OBS_STREAMING_PRESET)
+                    self.assertIn(True, fake_obs.inspect_calls)
+
+                    # Second connect skips re-applying once version flag is saved.
+                    runtime.command('connect/obs', {'port': 4455, 'password': 'pw'})
+                    self.assertEqual(fake_obs.apply_calls, [True])
+                finally:
+                    runtime.hub_sync = MagicMock() if runtime.hub_sync is None else runtime.hub_sync
+                    runtime.close()
 
 
 if __name__ == '__main__':

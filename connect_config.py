@@ -58,6 +58,7 @@ class ConnectConfig:
                            simSource='iracing', iracingTelemetryDir='',
                            iracingReplayDir='', reconcileIbt=True,
                            obsSceneIracing='', obsSceneFh6='',
+                           obsStreamingPresetVersion='',
                            hubEnabled=False, hubUrl='',
                            hubTokenSecret='', hubDeleteLocalVideoAfterUpload=False)
         if self.path.exists():

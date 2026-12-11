@@ -17,6 +17,8 @@ from sims.iracing_ini import (
 )
 from sims.schema import SIM_FH6, SIM_IRACING
 
+CENTER_OBS_STREAMING_PRESET = '720p30-v1'
+
 
 class ConnectRuntime(Runtime):
     def __init__(self, config, obs=None):
@@ -98,10 +100,38 @@ class ConnectRuntime(Runtime):
         inspect = getattr(obs, 'inspect_setup', None)
         if inspect and obs.ws is not None and not getattr(obs, 'external_recording', False):
             try:
+                if self.edition == CENTER:
+                    try:
+                        return inspect(streaming_preset=True)
+                    except TypeError:
+                        return inspect()
                 return inspect()
             except Exception:
                 return None
         return None
+
+    def _maybe_apply_center_obs_preset(self):
+        if self.edition != CENTER:
+            return
+        if self.config.values.get('obsStreamingPresetVersion') == CENTER_OBS_STREAMING_PRESET:
+            return
+        obs = self.recorder.obs
+        if not (obs.enabled and obs.ws is not None):
+            return
+        if getattr(obs, 'owned', False) or getattr(obs, 'external_recording', False):
+            return
+        fix = getattr(obs, 'apply_recommended_output', None)
+        if not fix:
+            return
+        try:
+            try:
+                fix(target_720p30=True)
+            except TypeError:
+                fix()
+            self.config.save(obsStreamingPresetVersion=CENTER_OBS_STREAMING_PRESET)
+            logging.info('Applied Center OBS 720p 30fps Hybrid MP4 preset')
+        except Exception as err:
+            logging.warning('Could not apply Center OBS 720p 30fps preset: %r', err)
 
     def _iracing_ini_status(self, force=False):
         ini_path = default_iracing_app_ini(telemetry_dir=self.config.values.get('iracingTelemetryDir') or None)
@@ -128,6 +158,7 @@ class ConnectRuntime(Runtime):
             try:
                 self.recorder.obs.connect(self.config.values['obsPort'], self.config.password())
                 self.recorder.recover_obs_recording()
+                self._maybe_apply_center_obs_preset()
                 self._refresh_obs_setup()
             except ValueError as error:
                 self.setup_error = str(error)
@@ -363,6 +394,7 @@ class ConnectRuntime(Runtime):
                     secret = protect_password(effective_password)
                 self.config.save(obsPort=port, obsSecret=secret)
                 self._sync_obs_scenes()
+                self._maybe_apply_center_obs_preset()
                 setup = self._refresh_obs_setup()
                 if setup and not self.config.values['complete']:
                     suggested = setup.get('suggestedScenes') or {}
@@ -383,7 +415,13 @@ class ConnectRuntime(Runtime):
                 inspect = getattr(r.obs, 'inspect_setup', None)
                 if not inspect:
                     raise ValueError('Diagnóstico de OBS no disponible')
-                setup = inspect()
+                if self.edition == CENTER:
+                    try:
+                        setup = inspect(streaming_preset=True)
+                    except TypeError:
+                        setup = inspect()
+                else:
+                    setup = inspect()
                 return {'ok': True, 'setup': setup}
             elif name == 'connect/obs-fix-output':
                 if not (r.obs.enabled and r.obs.ws is not None):
@@ -391,7 +429,14 @@ class ConnectRuntime(Runtime):
                 fix = getattr(r.obs, 'apply_recommended_output', None)
                 if not fix:
                     raise ValueError('Ajuste automático de OBS no disponible')
-                setup = fix()
+                if self.edition == CENTER:
+                    try:
+                        setup = fix(target_720p30=True)
+                    except TypeError:
+                        setup = fix()
+                    self.config.save(obsStreamingPresetVersion=CENTER_OBS_STREAMING_PRESET)
+                else:
+                    setup = fix()
                 return {'ok': True, 'setup': setup}
             elif name == 'connect/obs-scene':
                 if not (r.obs.enabled and r.obs.ws is not None):

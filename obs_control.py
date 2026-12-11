@@ -367,7 +367,7 @@ class OBS:
         val = resp.get('parameterValue')
         return val if val is not None else resp.get('defaultParameterValue')
 
-    def inspect_setup(self):
+    def inspect_setup(self, streaming_preset=False):
         """Read-only audit of OBS output format, pause compatibility, and scenes/capture sources."""
         if not self.ws:
             raise ValueError('OBS desconectado')
@@ -382,7 +382,13 @@ class OBS:
             num = v.get('fpsNumerator') or 0
             den = v.get('fpsDenominator') or 1
             fps = round(num / den) if num and den else None
-            video = dict(width=v.get('outputWidth'), height=v.get('outputHeight'), fps=fps)
+            video = dict(
+                width=v.get('outputWidth'),
+                height=v.get('outputHeight'),
+                baseWidth=v.get('baseWidth'),
+                baseHeight=v.get('baseHeight'),
+                fps=fps,
+            )
         except Exception:
             pass
         profile = None
@@ -545,9 +551,31 @@ class OBS:
             )
 
         checks = [fmt_check, enc_check, scene_check]
+        if streaming_preset:
+            v_width = video.get('width') or 0
+            v_height = video.get('height') or 0
+            v_fps = video.get('fps') or 0
+            if v_height and v_height <= 720 and v_fps and v_fps <= 30:
+                video_check = dict(
+                    id='video',
+                    status='ok',
+                    label=f'{v_width}×{v_height} @ {v_fps} fps',
+                    detail='Optimizado para streaming fluido en LCPC Hub.',
+                    fixable=False,
+                )
+            else:
+                video_check = dict(
+                    id='video',
+                    status='warn',
+                    label=f'{v_width or "?"}×{v_height or "?"} @ {v_fps or "?"} fps',
+                    detail='Recomendado 1280×720 @ 30 fps para carga y streaming rápido.',
+                    fixable=True,
+                )
+            checks.append(video_check)
         can_quick_fix_output = bool(
             (fmt_check['fixable'] and rec_type.lower() != 'ffmpeg')
             or (enc_check['fixable'] and not is_advanced)
+            or any(c['id'] == 'video' and c['fixable'] for c in checks)
         )
         self.setup_info = dict(
             obsVersion=version.get('obsVersion'),
@@ -577,8 +605,8 @@ class OBS:
         if status.get('outputActive'):
             raise ValueError('Detén la grabación activa en OBS antes de cambiar su configuración')
 
-    def apply_recommended_output(self):
-        """Explicit user action: configure Hybrid MP4 (and independent Simple quality for pauses)."""
+    def apply_recommended_output(self, target_720p30=False):
+        """Configure Hybrid MP4 (and compact 720p 30fps output when streaming_preset/target_720p30)."""
         if not self.ws:
             raise ValueError('OBS desconectado')
         self._ensure_not_recording()
@@ -590,16 +618,39 @@ class OBS:
             self.request('SetProfileParameter', dict(
                 parameterCategory='AdvOut', parameterName='RecFormat2', parameterValue='hybrid_mp4',
             ))
+            if target_720p30:
+                try:
+                    self.request('SetProfileParameter', dict(
+                        parameterCategory='AdvOut', parameterName='RecRescale', parameterValue='false',
+                    ))
+                except Exception:
+                    pass
         else:
             self.request('SetProfileParameter', dict(
                 parameterCategory='SimpleOutput', parameterName='RecFormat2', parameterValue='hybrid_mp4',
             ))
             rec_quality = str(self._profile_param('SimpleOutput', 'RecQuality') or 'Stream')
-            if rec_quality.lower() == 'stream':
+            if rec_quality.lower() == 'stream' or target_720p30:
                 self.request('SetProfileParameter', dict(
                     parameterCategory='SimpleOutput', parameterName='RecQuality', parameterValue='Small',
                 ))
-        return self.inspect_setup()
+        if target_720p30:
+            cur_video = {}
+            try:
+                cur_video = self.request('GetVideoSettings')
+            except Exception:
+                pass
+            base_w = int(cur_video.get('baseWidth') or cur_video.get('outputWidth') or 1920)
+            base_h = int(cur_video.get('baseHeight') or cur_video.get('outputHeight') or 1080)
+            self.request('SetVideoSettings', dict(
+                baseWidth=base_w,
+                baseHeight=base_h,
+                outputWidth=1280,
+                outputHeight=720,
+                fpsNumerator=30,
+                fpsDenominator=1,
+            ))
+        return self.inspect_setup(streaming_preset=target_720p30)
 
     def create_sim_scene(self, sim_id):
         """Explicit user action: non-destructively create/complete a VertexLab game-capture scene."""
