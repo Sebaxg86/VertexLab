@@ -251,6 +251,37 @@ class WinAutostartTests(unittest.TestCase):
                 finally:
                     runtime.close()
 
+    def test_write_obs_center_bitrate_preset_prefers_nvenc_and_falls_back_to_zerolatency_x264(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            obs_dir = Path(tmp) / 'obs-studio'
+            prof = obs_dir / 'basic' / 'profiles' / 'Untitled'
+            prof.mkdir(parents=True, exist_ok=True)
+            (prof / 'basic.ini').write_text('[Output]\nMode=Advanced\n\n[AdvOut]\nRecEncoder=obs_x264\n', encoding='utf-8')
+
+            res_nvenc = win_autostart.write_obs_center_bitrate_preset(
+                config_dir=obs_dir,
+                profile_dir_name='Untitled',
+                nvenc_available=True,
+            )
+            self.assertEqual(res_nvenc['encoder'], 'jim_nvenc')
+            self.assertIn('RecEncoder=jim_nvenc', (prof / 'basic.ini').read_text(encoding='utf-8'))
+            enc_nvenc = json.loads((prof / 'recordEncoder.json').read_text(encoding='utf-8'))
+            self.assertEqual(enc_nvenc['lookahead'], False)
+            self.assertEqual(enc_nvenc['bf'], 0)
+            self.assertEqual(enc_nvenc['keyint_sec'], 2)
+
+            (prof / 'basic.ini').write_text('[Output]\nMode=Simple\n\n[AdvOut]\nRecEncoder=obs_x264\n', encoding='utf-8')
+            res_x264 = win_autostart.write_obs_center_bitrate_preset(
+                config_dir=obs_dir,
+                profile_dir_name='Untitled',
+                nvenc_available=False,
+            )
+            self.assertEqual(res_x264['encoder'], 'obs_x264')
+            enc_x264 = json.loads((prof / 'recordEncoder.json').read_text(encoding='utf-8'))
+            self.assertEqual(enc_x264['tune'], 'zerolatency')
+            self.assertIn('bframes=0', enc_x264['x264opts'])
+
 
 if __name__ == '__main__':
     unittest.main()

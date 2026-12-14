@@ -262,6 +262,8 @@ class CenterHubSyncTests(unittest.TestCase):
                 received['uploads'][self.path] = {
                     'size': len(data),
                     'content_type': self.headers.get('Content-Type'),
+                    'content_encoding': self.headers.get('Content-Encoding'),
+                    'data': data,
                 }
                 payload = json.dumps({'ok': True}).encode()
                 self.send_response(200)
@@ -320,6 +322,10 @@ class CenterHubSyncTests(unittest.TestCase):
                 self.assertEqual(vmeta['shiftLights']['redlineRpm'], 7000.0)
                 self.assertEqual(len(vmeta['sectors']), 2)
                 self.assertIn(f'/api/rigs/ingest/{session_uuid}/media/telemetry', received['uploads'])
+                tel_up = received['uploads'][f'/api/rigs/ingest/{session_uuid}/media/telemetry']
+                self.assertEqual(tel_up['content_encoding'], 'gzip')
+                import gzip as _gzip
+                self.assertIn(b'"t": 0.0', _gzip.decompress(tel_up['data']))
                 self.assertIn(f'/api/rigs/ingest/{session_uuid}/media/archive', received['uploads'])
                 self.assertIn(f'/api/rigs/ingest/{session_uuid}/media/video', received['uploads'])
                 self.assertTrue((data_dir / 'stint_member_01.mp4').exists())

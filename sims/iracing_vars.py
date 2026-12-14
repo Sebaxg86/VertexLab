@@ -215,6 +215,35 @@ _SESSION_CONSTANT_ROW_KEYS = frozenset({
 })
 
 
+_ROW_FLOAT_DECIMALS = {
+    't': 4,
+    'wall': 4,
+    'videoTime': 4,
+    'raceTime': 4,
+    'lapTime': 4,
+    'lapDistPct': 4,
+    'steer': 4,
+    'steeringWheelAngle': 4,
+    'steeringWheelAngleMax': 4,
+    'shiftIndicatorPct': 4,
+    'x': 3,
+    'y': 3,
+    'z': 3,
+    'speed': 3,
+    'distance': 3,
+    'lapDist': 3,
+    'accelX': 3,
+    'accelY': 3,
+    'accelZ': 3,
+    'rpm': 1,
+    'throttle': 1,
+    'brake': 1,
+    'clutch': 1,
+    'lat': 6,
+    'lon': 6,
+}
+
+
 def compact_iracing_row(row):
     """Return a storage-compact copy of an iRacing row without duplicating static session metadata."""
     out = {}
@@ -223,7 +252,11 @@ def compact_iracing_row(row):
             continue
         if key in ('tireSlipCombined', 'tireSlipRatio', 'suspension') and isinstance(value, list) and all(v is None for v in value):
             continue
-        out[key] = value
+        decimals = _ROW_FLOAT_DECIMALS.get(key)
+        if decimals is not None and isinstance(value, float) and math.isfinite(value):
+            out[key] = round(value, decimals)
+        else:
+            out[key] = value
     return out
 
 
@@ -256,6 +289,8 @@ class IracingSampleMapper:
         self._dr_x = 0.0
         self._dr_z = 0.0
         self._dr_last_st = None
+        self._dr_last_lap = None
+        self._dr_last_dist = None
 
     def reset_lap_tracker(self):
         self._last_lap = None
@@ -265,6 +300,8 @@ class IracingSampleMapper:
         self._dr_x = 0.0
         self._dr_z = 0.0
         self._dr_last_st = None
+        self._dr_last_lap = None
+        self._dr_last_dist = None
 
     def _read(self, row_bytes, name):
         header = self.vars.get(name)
@@ -350,7 +387,13 @@ class IracingSampleMapper:
                 yaw = _finite_float(self._read(row_bytes, 'YawNorth'))
             if yaw is not None and (vx is not None or speed_ms > 0.0):
                 if active:
-                    if self._dr_last_st is not None:
+                    teleported = (
+                        lap_dist is not None
+                        and self._dr_last_dist is not None
+                        and self._dr_last_lap == lap
+                        and (self._dr_last_dist - lap_dist) > 150.0
+                    )
+                    if self._dr_last_st is not None and not teleported:
                         dt = session_time - self._dr_last_st
                         if 0.0 < dt <= 0.5:
                             v_fwd = vx if vx is not None else speed_ms
@@ -358,8 +401,12 @@ class IracingSampleMapper:
                             self._dr_x += (v_fwd * math.cos(yaw) - v_lat * math.sin(yaw)) * dt
                             self._dr_z += (v_fwd * math.sin(yaw) + v_lat * math.cos(yaw)) * dt
                     self._dr_last_st = session_time
+                    self._dr_last_lap = lap
+                    self._dr_last_dist = lap_dist
                 else:
                     self._dr_last_st = None
+                    self._dr_last_lap = None
+                    self._dr_last_dist = None
                 x, z = round(self._dr_x, 3), round(self._dr_z, 3)
             else:
                 x, z = 0.0, 0.0

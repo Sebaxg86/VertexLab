@@ -9,7 +9,7 @@ import time
 import uuid
 
 from sims.schema import SIM_FH6, SIM_IRACING
-from win_autostart import read_obs_websocket_config, write_obs_center_bitrate_preset
+from win_autostart import _pick_h264_encoder, read_obs_websocket_config, write_obs_center_bitrate_preset
 
 CAPTURE_INPUT_KINDS = frozenset({
     'game_capture',
@@ -629,8 +629,19 @@ class OBS:
                 except Exception:
                     pass
             cur_enc = str(self._profile_param('AdvOut', 'RecEncoder') or '')
-            low_enc = cur_enc.strip().lower()
-            target_enc = cur_enc.strip() if (low_enc and low_enc != 'none' and not _is_non_h264(low_enc)) else 'obs_x264'
+            simple_enc = str(self._profile_param('SimpleOutput', 'RecEncoder') or self._profile_param('SimpleOutput', 'StreamEncoder') or '')
+            target_enc = _pick_h264_encoder(cur_enc, simple_enc=simple_enc)
+            profile_name = None
+            try:
+                profile_name = self.request('GetProfileList').get('currentProfileName')
+            except Exception:
+                pass
+            try:
+                preset_res = write_obs_center_bitrate_preset(profile_dir_name=profile_name)
+                if preset_res.get('encoder'):
+                    target_enc = preset_res['encoder']
+            except Exception:
+                pass
             for pname, pval in (
                 ('RecType', 'Standard'),
                 ('RecFormat2', 'hybrid_mp4'),
@@ -646,15 +657,6 @@ class OBS:
                     ))
                 except Exception:
                     pass
-            profile_name = None
-            try:
-                profile_name = self.request('GetProfileList').get('currentProfileName')
-            except Exception:
-                pass
-            try:
-                write_obs_center_bitrate_preset(profile_dir_name=profile_name)
-            except Exception:
-                pass
         elif output_mode.lower() == 'advanced':
             rec_type = str(self._profile_param('AdvOut', 'RecType') or 'Standard')
             if rec_type.lower() == 'ffmpeg':

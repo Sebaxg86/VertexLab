@@ -215,23 +215,51 @@ def _pick_obs_profile_dir(root, profile_dir_name=None):
     return profiles_root / 'Untitled'
 
 
-def _pick_h264_encoder(existing_enc):
+def has_nvidia_nvenc():
+    """Return True when the NVIDIA NVENC runtime DLL is present on Windows."""
+    if os.name != 'nt':
+        return False
+    sys_root = Path(os.environ.get('SystemRoot') or r'C:\Windows')
+    return (sys_root / 'System32' / 'nvEncodeAPI64.dll').is_file()
+
+
+def _pick_h264_encoder(existing_enc, simple_enc=None, nvenc_available=None):
     raw = str(existing_enc or '').strip()
     low = raw.lower()
+    if any(tok in low for tok in ('nvenc', 'qsv', 'amf')) and not any(tok in low for tok in ('hevc', 'h265', 'av1')):
+        return raw
+
+    simple_raw = str(simple_enc or '').strip()
+    simple_low = simple_raw.lower()
+    if simple_low and not any(tok in simple_low for tok in ('hevc', 'h265', 'av1')):
+        if 'nvenc' in simple_low:
+            return 'jim_nvenc'
+        if 'qsv' in simple_low:
+            return 'obs_qsv11'
+        if 'amf' in simple_low or 'amd' in simple_low:
+            return 'h264_texture_amf'
+
+    use_nvenc = has_nvidia_nvenc() if nvenc_available is None else bool(nvenc_available)
+    if use_nvenc:
+        return 'jim_nvenc'
+
     if low and low != 'none' and not any(tok in low for tok in ('hevc', 'h265', 'av1')):
         return raw
     return 'obs_x264'
 
 
-def write_obs_center_bitrate_preset(config_dir=None, profile_dir_name=None, bitrate_kbps=3500):
-    """Write Advanced 720p30 CBR 3.5 Mbps H.264 Hybrid MP4 preset + recordEncoder.json for Center rigs."""
+def write_obs_center_bitrate_preset(config_dir=None, profile_dir_name=None, bitrate_kbps=3500, nvenc_available=None):
+    """Write Advanced 720p30 CBR 3.5 Mbps zero-latency H.264 Hybrid MP4 preset + recordEncoder.json for Center rigs."""
     root = Path(config_dir) if config_dir else obs_studio_config_dir()
     if root is None:
         return dict(updated=False, path='', encoder='')
     profile_dir = _pick_obs_profile_dir(root, profile_dir_name=profile_dir_name)
     basic_ini = profile_dir / 'basic.ini'
     existing_enc = _read_ini_value(basic_ini, 'AdvOut', 'RecEncoder')
-    rec_encoder = _pick_h264_encoder(existing_enc)
+    simple_enc = _read_ini_value(basic_ini, 'SimpleOutput', 'RecEncoder') or _read_ini_value(
+        basic_ini, 'SimpleOutput', 'StreamEncoder',
+    )
+    rec_encoder = _pick_h264_encoder(existing_enc, simple_enc=simple_enc, nvenc_available=nvenc_available)
 
     basic_updates = {
         'Output': {'Mode': 'Advanced'},
@@ -256,14 +284,36 @@ def write_obs_center_bitrate_preset(config_dir=None, profile_dir_name=None, bitr
     ini_changed = _set_ini_values(basic_ini, basic_updates)
 
     rec_enc_path = profile_dir / 'recordEncoder.json'
-    enc_payload = {
-        'rate_control': 'CBR',
-        'bitrate': int(bitrate_kbps),
-        'keyint_sec': 2,
-        'profile': 'high',
-    }
-    if 'x264' in rec_encoder.lower():
-        enc_payload['preset'] = 'veryfast'
+    low_enc = rec_encoder.lower()
+    if 'nvenc' in low_enc:
+        enc_payload = {
+            'rate_control': 'CBR',
+            'bitrate': int(bitrate_kbps),
+            'keyint_sec': 2,
+            'preset': 'p4',
+            'profile': 'high',
+            'lookahead': False,
+            'psycho_aq': False,
+            'bf': 0,
+        }
+    elif 'x264' in low_enc:
+        enc_payload = {
+            'rate_control': 'CBR',
+            'bitrate': int(bitrate_kbps),
+            'keyint_sec': 2,
+            'preset': 'veryfast',
+            'profile': 'high',
+            'tune': 'zerolatency',
+            'x264opts': 'bframes=0:rc-lookahead=0',
+        }
+    else:
+        enc_payload = {
+            'rate_control': 'CBR',
+            'bitrate': int(bitrate_kbps),
+            'keyint_sec': 2,
+            'profile': 'high',
+            'bf': 0,
+        }
     profile_dir.mkdir(parents=True, exist_ok=True)
     enc_text = json.dumps(enc_payload, indent=4)
     old_enc_text = ''

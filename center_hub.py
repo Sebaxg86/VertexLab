@@ -1,6 +1,8 @@
 ﻿"""VertexConnect Center: background agent that pushes finished sessions to a simulation-center Hub."""
 from datetime import datetime, timezone
+import gzip
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -158,7 +160,7 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.13',
+        agent_version='0.3.14',
         heartbeat_interval=30.0,
         http_opener=None,
     ):
@@ -302,7 +304,7 @@ class CenterHubSync:
         except (urllib.error.URLError, TimeoutError, OSError) as err:
             raise _TransientSyncError(str(err)) from err
 
-    def _put_body(self, url, token, body, size: int, content_type: str, timeout=300.0):
+    def _put_body(self, url, token, body, size: int, content_type: str, timeout=300.0, extra_headers=None):
         headers = {
             'Authorization': f'Bearer {token}',
             'Accept': 'application/json',
@@ -310,6 +312,8 @@ class CenterHubSync:
             'Content-Length': str(size),
             'User-Agent': self._user_agent(),
         }
+        if extra_headers:
+            headers.update(extra_headers)
         req = urllib.request.Request(url, data=body, headers=headers, method='PUT')
         try:
             with self.http_opener(req, timeout=timeout) as resp:
@@ -331,10 +335,10 @@ class CenterHubSync:
         except (urllib.error.URLError, TimeoutError, OSError) as err:
             raise _TransientSyncError(str(err)) from err
 
-    def _upload_file_stream(self, url, token, file_path: Path, content_type: str, timeout=300.0):
+    def _upload_file_stream(self, url, token, file_path: Path, content_type: str, timeout=300.0, extra_headers=None):
         size = file_path.stat().st_size
         with file_path.open('rb') as stream:
-            return self._put_body(url, token, stream, size, content_type, timeout=timeout)
+            return self._put_body(url, token, stream, size, content_type, timeout=timeout, extra_headers=extra_headers)
 
     def _upload_bytes_chunk(self, url, token, chunk: bytes, content_type='application/octet-stream', timeout=180.0):
         return self._put_body(url, token, chunk, len(chunk), content_type, timeout=timeout)
@@ -403,11 +407,12 @@ class CenterHubSync:
                 pass
             raise
 
-    def _upload_media(self, base_media_url, token, file_path: Path, content_type: str, timeout=300.0):
+    def _upload_media(self, base_media_url, token, file_path: Path, content_type: str, timeout=300.0, extra_headers=None):
         size = file_path.stat().st_size
-        if size > self.multipart_threshold_bytes:
-            return self._upload_file_multipart(base_media_url, token, file_path, content_type, timeout=min(timeout, 180.0))
-        return self._upload_file_stream(base_media_url, token, file_path, content_type, timeout=timeout)
+        if size > self.multipart_threshold_bytes or extra_headers:
+            if size > self.multipart_threshold_bytes:
+                return self._upload_file_multipart(base_media_url, token, file_path, content_type, timeout=min(timeout, 180.0))
+        return self._upload_file_stream(base_media_url, token, file_path, content_type, timeout=timeout, extra_headers=extra_headers)
 
     def send_heartbeat(self):
         if not self.is_configured():
@@ -459,6 +464,41 @@ class CenterHubSync:
             for line in jsonl_path.read_text(encoding='utf-8').splitlines()
             if line.strip()
         ]
+        if (
+            meta.get('sim') == 'iracing'
+            and meta.get('telemetrySource') != 'ibt'
+            and bool(self.config.values.get('reconcileIbt', True))
+        ):
+            try:
+                from sims.iracing_ibt import find_matching_ibts, reconcile_session_with_ibts
+                from sims.iracing_replay import candidate_iracing_telemetry_dirs
+
+                tel_dir = self.config.values.get('iracingTelemetryDir') or None
+                search_dirs = [Path(tel_dir)] if tel_dir else candidate_iracing_telemetry_dirs()
+                live_sts = [r['raceTime'] for r in rows if isinstance(r.get('raceTime'), (int, float))]
+                live_range = (min(live_sts), max(live_sts)) if live_sts else None
+                ibt_paths = find_matching_ibts(
+                    search_dirs,
+                    meta,
+                    started_after=meta.get('created'),
+                    live_st_range=live_range,
+                    stability_seconds=0.2,
+                    timeout=1.5,
+                )
+                if ibt_paths:
+                    rec_meta, rec_rows = reconcile_session_with_ibts(meta, rows, ibt_paths)
+                    if rec_meta.get('telemetrySource') == 'ibt' and rec_rows:
+                        tmp_jsonl = jsonl_path.with_suffix('.jsonl.tmp')
+                        with tmp_jsonl.open('w', encoding='utf-8') as out:
+                            for row in rec_rows:
+                                out.write(json.dumps(row, ensure_ascii=False) + '\n')
+                        os.replace(tmp_jsonl, jsonl_path)
+                        _atomic_write_json(meta_path, rec_meta)
+                        meta = rec_meta
+                        rows = rec_rows
+                        logging.info('Pre-upload .ibt reconciliation upgraded session %s (%d rows)', sid, len(rows))
+            except Exception as err:
+                logging.warning('Pre-upload .ibt reconciliation skipped for %s: %r', sid, err)
         laps = _extract_laps(rows)
 
         preview_path = None
@@ -500,17 +540,31 @@ class CenterHubSync:
         if not session_id:
             raise _TransientSyncError('El Hub del centro no devolvió session_id')
 
-        # 1. Telemetry JSONL
-        self._upload_media(
-            f'{hub_url}/api/rigs/ingest/{session_id}/media/telemetry',
-            token,
-            jsonl_path,
-            'application/x-ndjson',
-            timeout=120.0,
-        )
-
-        # 2. Compact portable .vrtx archive (telemetry-only so MP4 isn't duplicated)
         with tempfile.TemporaryDirectory() as tmp_dir:
+            # 1. Telemetry JSONL (gzip-compressed when under multipart limit to cut transfer & R2 size ~10x)
+            gz_path = Path(tmp_dir) / f'{sid}.jsonl.gz'
+            with jsonl_path.open('rb') as src, gz_path.open('wb') as gz_fh:
+                with gzip.GzipFile(filename='', mode='wb', compresslevel=5, fileobj=gz_fh, mtime=0) as gz_out:
+                    shutil.copyfileobj(src, gz_out, length=262144)
+            if gz_path.stat().st_size <= self.multipart_threshold_bytes:
+                self._upload_media(
+                    f'{hub_url}/api/rigs/ingest/{session_id}/media/telemetry',
+                    token,
+                    gz_path,
+                    'application/x-ndjson',
+                    timeout=120.0,
+                    extra_headers={'Content-Encoding': 'gzip'},
+                )
+            else:
+                self._upload_media(
+                    f'{hub_url}/api/rigs/ingest/{session_id}/media/telemetry',
+                    token,
+                    jsonl_path,
+                    'application/x-ndjson',
+                    timeout=120.0,
+                )
+
+            # 2. Compact portable .vrtx archive (telemetry-only so MP4 isn't duplicated)
             vrtx_path = Path(tmp_dir) / f'{sid}.vrtx'
             export_meta = dict(meta)
             export_meta.pop('videoPath', None)

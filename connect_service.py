@@ -18,6 +18,7 @@ from sims.iracing_ini import (
 from sims.schema import SIM_FH6, SIM_IRACING
 from win_autostart import (
     find_obs_executable,
+    has_nvidia_nvenc,
     is_startup_enabled,
     launch_obs_background,
     set_startup_enabled,
@@ -25,7 +26,7 @@ from win_autostart import (
     write_obs_center_bitrate_preset,
 )
 
-CENTER_OBS_STREAMING_PRESET = '720p30-cbr3500-v3'
+CENTER_OBS_STREAMING_PRESET = '720p30-nvenc-cbr3500-v4'
 
 
 class ConnectRuntime(Runtime):
@@ -142,6 +143,7 @@ class ConnectRuntime(Runtime):
         try:
             prev_setup = self._refresh_obs_setup() or {}
             prev_mode = str(prev_setup.get('outputMode') or '')
+            prev_enc = str(prev_setup.get('recEncoder') or '')
             changes = dict(obsStreamingPresetVersion=CENTER_OBS_STREAMING_PRESET)
             if auto_cfg:
                 res = auto_cfg(SIM_IRACING)
@@ -156,11 +158,17 @@ class ConnectRuntime(Runtime):
             self.config.save(**changes)
             if 'obsSceneIracing' in changes:
                 self._sync_obs_scenes()
-            logging.info('Applied Center OBS zero-config 720p 30fps CBR 3.5M + scene center preset')
+            logging.info('Applied Center OBS zero-config 720p 30fps NVENC CBR 3.5M + scene center preset')
+            needs_reload = bool(
+                prev_mode
+                and (
+                    prev_mode.lower() != 'advanced'
+                    or (has_nvidia_nvenc() and 'nvenc' not in prev_enc.lower())
+                )
+            )
             if (
                 os.name == 'nt'
-                and prev_mode
-                and prev_mode.lower() != 'advanced'
+                and needs_reload
                 and self.config.values.get('autoLaunchObs')
                 and hasattr(obs, 'disconnect')
             ):

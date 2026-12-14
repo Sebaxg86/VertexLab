@@ -539,6 +539,7 @@ def find_matching_ibts(
 
         raw_candidates.sort(key=lambda item: item[0], reverse=True)
         matched = []
+        had_pending_locked = False
         for _, path in raw_candidates[:30]:
             try:
                 stat = path.stat()
@@ -551,10 +552,12 @@ def find_matching_ibts(
             if stability_seconds > 0 and timeout > 0:
                 wait_limit = min(3.0, max(0.2, deadline - time.monotonic()))
                 if not _wait_for_stable_file(path, stability_seconds=stability_seconds, timeout=wait_limit):
+                    had_pending_locked = True
                     continue
             try:
                 parsed = _read_ibt_metadata_only(path)
             except (OSError, ValueError):
+                had_pending_locked = True
                 continue
             if parsed is None:
                 continue
@@ -576,12 +579,15 @@ def find_matching_ibts(
             matched.append((disk.session_start_time, stat.st_mtime, path))
 
         matched.sort(key=lambda item: (item[0], item[1]))
-        return [item[2] for item in matched]
+        return [item[2] for item in matched], had_pending_locked
 
+    last_found = []
     while True:
-        found = _scan()
-        if found or time.monotonic() >= deadline:
-            return found
+        found, had_pending_locked = _scan()
+        if found:
+            last_found = found
+        if (found and not had_pending_locked) or time.monotonic() >= deadline:
+            return last_found or found
         time.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
 
 

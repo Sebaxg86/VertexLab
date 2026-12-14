@@ -311,6 +311,28 @@ let input='';process.stdin.on('data',chunk=>input+=chunk);process.stdin.on('end'
         self.feed(800.4)
         self.assertAlmostEqual(self.rec.last_row['videoTime'], 1)
 
+    def test_periodic_resync_creates_new_segment_on_drift_and_skips_small_jitter(self):
+        self.obs.wall, self.obs.duration = 100.0, 0.0
+        self.feed(100.0)
+        # Advance below PAUSE_AFTER (0.5s < 0.6s) up to +29.5s; at +30.0s OBS has only 15 ms jitter (< 40 ms threshold) -> no split.
+        for step in range(1, 60):
+            self.feed(100.0 + step * 0.5)
+        self.obs.anchor = lambda: dict(wall=130.0, video=29.985, uncertainty=0.0, paused=False, active=True)
+        self.feed(130.0)
+        self.assertEqual(len(self.rec.meta['syncSegments']), 1)
+
+        # Keep OBS synchronized up to +59.5s, then simulate -450 ms drift at +60.0s -> splits into a recalibrated segment.
+        for step in range(61, 120):
+            w = 100.0 + step * 0.5
+            self.obs.anchor = lambda w=w: dict(wall=w, video=w - 100.0, uncertainty=0.0, paused=False, active=True)
+            self.feed(w)
+        self.obs.anchor = lambda: dict(wall=160.0, video=59.55, uncertainty=0.002, paused=False, active=True)
+        self.feed(160.0)
+        self.assertEqual(len(self.rec.meta['syncSegments']), 2)
+        last_seg = self.rec.meta['syncSegments'][-1]
+        self.assertAlmostEqual(last_seg['tStart'], 60.0)
+        self.assertAlmostEqual(last_seg['videoStart'], 59.55)
+
     def test_manual_session_records_free_roam(self):
         sid = self.rec.begin(100, name='Prueba manual', manual=True)
         self.feed(100.1,event=False)

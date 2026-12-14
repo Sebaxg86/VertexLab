@@ -30,7 +30,7 @@ class IracingAdapter:
     end_confirm_seconds = None
     end_reason = 'iracing-disconnected'
     pause_after = 1.5
-    pause_debounce_seconds = 1.0
+    pause_debounce_seconds = 0.35
 
     def __init__(
         self,
@@ -38,7 +38,7 @@ class IracingAdapter:
         replay_dir=None,
         reconcile_ibt=True,
         ibt_stability_seconds=0.25,
-        ibt_wait_timeout=8.0,
+        ibt_wait_timeout=15.0,
         replay_stability_seconds=0.25,
         replay_wait_timeout=1.5,
         flush_disk_telemetry=None,
