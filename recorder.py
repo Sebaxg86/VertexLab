@@ -27,8 +27,6 @@ def car_name(ordinal):
 class Recorder:
     PAUSE_AFTER = .6
     END_CONFIRM = 1.5
-    RESYNC_INTERVAL = 30.0
-    RESYNC_DRIFT_THRESHOLD = 0.04
 
     def __init__(self, data, obs, ownership_path=None, adapters=None, auto_record_gate=None):
         self.data = Path(data)
@@ -51,7 +49,6 @@ class Recorder:
         self.block_auto = False
         self.segment = None
         self.paused_video = None
-        self._last_resync_wall = None
         self.error = None
         self.last_saved = None
         self.revision = 0
@@ -274,7 +271,6 @@ class Recorder:
             self.last_row = None
             self.segment = None
             self.paused_video = None
-            self._last_resync_wall = wall
             self.negative_since = None
             self.inactive_since = None
             self.error = None
@@ -306,7 +302,6 @@ class Recorder:
             self.mode = 'armed' if self.auto else 'idle'
             self.segment = None
             self.paused_video = None
-            self._last_resync_wall = wall
             self.negative_since = None
             raise
 
@@ -326,42 +321,6 @@ class Recorder:
         self.meta['syncSegments'].append(self.segment)
         if self.meta['syncState'] != 'error':
             self.meta['syncState'] = 'estimated'
-        self._last_resync_wall = wall
-
-    def _maybe_resync_obs(self, wall):
-        if self.mode != 'recording' or not self.segment or not getattr(self.obs, 'owned', False):
-            return
-        if self._last_resync_wall is None or (wall - self._last_resync_wall) < self.RESYNC_INTERVAL:
-            return
-        anchor_fn = getattr(self.obs, 'anchor', None)
-        if not callable(anchor_fn):
-            return
-        self._last_resync_wall = wall
-        try:
-            anchor = anchor_fn()
-        except Exception:
-            return
-        if not isinstance(anchor, dict) or not anchor.get('active') or anchor.get('paused'):
-            return
-        video = anchor.get('video')
-        a_wall = anchor.get('wall')
-        if not (isinstance(video, (int, float)) and isinstance(a_wall, (int, float))):
-            return
-        anchor_t = self.t + max(0.0, float(a_wall) - wall)
-        predicted_video = float(self.segment['videoStart']) + (anchor_t - float(self.segment['tStart']))
-        if abs(float(video) - predicted_video) < self.RESYNC_DRIFT_THRESHOLD:
-            return
-        self.segment['tEnd'] = max(self.segment['tStart'], anchor_t)
-        new_segment = dict(
-            tStart=anchor_t,
-            tEnd=anchor_t,
-            videoStart=float(video),
-            uncertainty=anchor.get('uncertainty', 0.0),
-            wallAnchor=float(a_wall),
-        )
-        self.segment = new_segment
-        self.meta['syncSegments'].append(new_segment)
-        self.persist()
 
     def pause(self, reason='silence'):
         if self.mode != 'recording':
@@ -510,7 +469,6 @@ class Recorder:
                    if self.segment and self.t >= self.segment['tStart'] else None)
         if self.segment:
             self.segment['tEnd'] = max(self.segment['tStart'], self.t)
-        self._maybe_resync_obs(wall)
         if self.file is None:
             self.data.mkdir(exist_ok=True, parents=True)
             self.file = (self.data/(self.meta['id']+'.jsonl')).open('a', encoding='utf-8')

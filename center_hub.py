@@ -160,7 +160,7 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.15',
+        agent_version='0.3.16',
         heartbeat_interval=10.0,
         http_opener=None,
         on_heartbeat=None,
