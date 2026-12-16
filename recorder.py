@@ -30,7 +30,7 @@ class Recorder:
     RESYNC_INTERVAL = 30.0
     RESYNC_DRIFT_THRESHOLD = 0.04
 
-    def __init__(self, data, obs, ownership_path=None, adapters=None):
+    def __init__(self, data, obs, ownership_path=None, adapters=None, auto_record_gate=None):
         self.data = Path(data)
         self.data.mkdir(exist_ok=True, parents=True)
         self.obs = obs
@@ -38,6 +38,7 @@ class Recorder:
         self.adapters = dict(adapters) if adapters else {}
         self.active_adapter = None
         self.on_session_finished = None
+        self.auto_record_gate = auto_record_gate
         self.auto = True
         self.meta = None
         self.file = None
@@ -485,6 +486,8 @@ class Recorder:
                 self.finish('new-event')
         if not self.meta:
             if not self.auto or self.block_auto:
+                return
+            if self.auto_record_gate is not None and not self.auto_record_gate(row):
                 return
             self.begin(wall, row)
             adapter = self.active_adapter or adapter

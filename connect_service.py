@@ -61,6 +61,7 @@ class ConnectRuntime(Runtime):
         self.recorder.mode = 'idle'
         self._sync_obs_scenes()
         self.edition = current_edition()
+        self._recording_reservation_id = None
         if self.edition == CENTER and 'autoLaunchObs' not in getattr(self.config, 'saved_keys', set()):
             self.config.values['autoLaunchObs'] = True
             if self.config.path.exists():
@@ -72,9 +73,48 @@ class ConnectRuntime(Runtime):
                 config=self.config,
                 data_dir=self.data,
                 status_provider=self.status,
+                on_heartbeat=self._on_hub_heartbeat,
             )
+            self.recorder.auto_record_gate = self._center_auto_record_gate
+
+    def _center_auto_record_gate(self, _row=None):
+        if not self.hub_sync or not self.hub_sync.is_configured():
+            return True
+        if self.hub_sync.allows_auto_recording():
+            self._recording_reservation_id = self.hub_sync.active_reservation_id
+            return True
+        self.hub_sync.trigger_refresh_if_needed(min_interval=3.0)
+        return False
+
+    def _on_hub_heartbeat(self, res):
+        if not isinstance(res, dict):
+            return
+        is_member = bool(res.get('is_member_session'))
+        res_id = res.get('active_reservation_id')
+        should_finish = False
+        if self.lock.acquire(timeout=0.5):
+            try:
+                meta = self.recorder.meta
+                if meta and meta.get('automatic', True):
+                    if not is_member:
+                        should_finish = True
+                    elif self._recording_reservation_id and res_id and res_id != self._recording_reservation_id:
+                        should_finish = True
+            finally:
+                self.lock.release()
+        else:
+            meta = self.recorder.meta
+            if meta and meta.get('automatic', True):
+                if not is_member or (self._recording_reservation_id and res_id and res_id != self._recording_reservation_id):
+                    should_finish = True
+        if should_finish:
+            try:
+                self.pending.put_nowait(('finish_recording', 'hub-session-ended'))
+            except Exception:
+                pass
 
     def _on_session_finished(self, meta):
+        self._recording_reservation_id = None
         super()._on_session_finished(meta)
         if self.hub_sync:
             self.hub_sync.enqueue_session(meta)

@@ -778,6 +778,12 @@ class Runtime:
                         self.recorder.on_sim_disconnect(task[1], task[2])
                     except Exception as e:
                         self.recorder.error = 'Error de registro: '+str(e)
+                elif task[0] == 'finish_recording':
+                    try:
+                        if self.recorder.meta and self.recorder.meta.get('automatic', True):
+                            self.recorder.finish(task[1])
+                    except Exception as e:
+                        self.recorder.error = 'Error de registro: '+str(e)
                 else:
                     _, name, body, done, result = task
                     try:

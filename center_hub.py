@@ -160,9 +160,10 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.14',
-        heartbeat_interval=30.0,
+        agent_version='0.3.15',
+        heartbeat_interval=10.0,
         http_opener=None,
+        on_heartbeat=None,
     ):
         self.config = config
         self.data_dir = Path(data_dir)
@@ -171,9 +172,11 @@ class CenterHubSync:
         self.agent_version = agent_version
         self.heartbeat_interval = max(2.0, float(heartbeat_interval))
         self.http_opener = http_opener or urllib.request.urlopen
+        self._on_heartbeat = on_heartbeat
 
         self._lock = threading.RLock()
         self._wakeup = threading.Event()
+        self._hb_wakeup = threading.Event()
         self._stop = threading.Event()
         self._hb_thread = None
         self._worker_thread = None
@@ -183,6 +186,10 @@ class CenterHubSync:
         self._heartbeat_error = None
         self._sync_error = None
         self._active_pilot_name = None
+        self._active_reservation_id = None
+        self._is_member_session = False
+        self._member_session_known = False
+        self._last_on_demand_hb = 0.0
         self._queue = self._load_queue()
 
     def _load_queue(self):
@@ -226,10 +233,33 @@ class CenterHubSync:
     def stop(self):
         self._stop.set()
         self._wakeup.set()
+        self._hb_wakeup.set()
         if self._hb_thread and self._hb_thread.is_alive():
             self._hb_thread.join(timeout=1.5)
         if self._worker_thread and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=1.5)
+
+    def allows_auto_recording(self):
+        with self._lock:
+            if not self.is_configured():
+                return True
+            return bool(self._is_member_session)
+
+    @property
+    def active_reservation_id(self):
+        with self._lock:
+            return self._active_reservation_id
+
+    def trigger_refresh_if_needed(self, min_interval=3.0):
+        with self._lock:
+            if not self.is_configured() or self._is_member_session:
+                return False
+            now = time.monotonic()
+            if self._last_on_demand_hb and (now - self._last_on_demand_hb) < float(min_interval):
+                return False
+            self._last_on_demand_hb = now
+        self._hb_wakeup.set()
+        return True
 
     @property
     def _last_error(self):
@@ -249,6 +279,8 @@ class CenterHubSync:
                 'lastSyncAt': self._last_sync_at,
                 'lastError': self._last_error,
                 'activePilotName': self._active_pilot_name,
+                'activeReservationId': self._active_reservation_id,
+                'isMemberSession': self._is_member_session,
             }
 
     def enqueue_session(self, meta):
@@ -438,10 +470,23 @@ class CenterHubSync:
         }
         try:
             res = self._request_json('POST', f'{hub_url}/api/rigs/heartbeat', token, payload=payload, timeout=10.0)
+            is_dict = isinstance(res, dict)
+            is_member = bool(res.get('is_member_session')) if is_dict else False
+            res_id = res.get('active_reservation_id') if is_dict else None
+            pilot_name = res.get('active_pilot_name') if is_dict else None
             with self._lock:
                 self._last_heartbeat_at = datetime.now(timezone.utc).isoformat()
-                self._active_pilot_name = res.get('active_pilot_name') if isinstance(res, dict) else None
+                if is_dict:
+                    self._active_pilot_name = pilot_name
+                    self._active_reservation_id = res_id
+                    self._is_member_session = is_member
+                    self._member_session_known = True
                 self._heartbeat_error = None
+            if callable(self._on_heartbeat) and is_dict:
+                try:
+                    self._on_heartbeat(res)
+                except Exception as cb_err:
+                    logging.warning('Hub heartbeat callback failed: %r', cb_err)
             return res
         except Exception as err:
             with self._lock:
@@ -483,7 +528,7 @@ class CenterHubSync:
                     started_after=meta.get('created'),
                     live_st_range=live_range,
                     stability_seconds=0.2,
-                    timeout=1.5,
+                    timeout=4.0,
                 )
                 if ibt_paths:
                     rec_meta, rec_rows = reconcile_session_with_ibts(meta, rows, ibt_paths)
@@ -640,9 +685,12 @@ class CenterHubSync:
 
     def _heartbeat_loop(self):
         while not self._stop.is_set():
+            self._hb_wakeup.clear()
             if self.is_configured():
                 self.send_heartbeat()
-            self._stop.wait(self.heartbeat_interval)
+            if self._stop.is_set():
+                break
+            self._hb_wakeup.wait(self.heartbeat_interval)
 
     def _worker_loop(self):
         while not self._stop.is_set():

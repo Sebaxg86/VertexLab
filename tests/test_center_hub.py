@@ -555,5 +555,158 @@ class CenterHubSyncTests(unittest.TestCase):
             self.assertEqual(hub.state()['lastError'], 'HTTP 413: too large')
 
 
+class CenterMemberGateTests(unittest.TestCase):
+    def _make_runtime(self, tmpdir):
+        try:
+            from test_racelab import FakeOBS
+        except ImportError:
+            from tests.test_racelab import FakeOBS
+        base = Path(tmpdir)
+        data_dir = base / 'sessions'
+        cfg = ConnectConfig(base / 'settings' / 'connect.json', default_data=data_dir)
+        cfg.save(
+            complete=True,
+            auto=True,
+            telemetryOnly=True,
+            hubEnabled=True,
+            hubUrl='https://hub.example.test',
+        )
+        cfg.hub_token = lambda: 'lcpc_rig_' + '1' * 40
+        obs = FakeOBS()
+        obs.enabled = False
+        with patch.dict(os.environ, {'VERTEX_EDITION': CENTER}):
+            runtime = ConnectRuntime(cfg, obs)
+        runtime.recorder.auto = True
+        return runtime, obs, data_dir
+
+    def _iracing_row(self, wall_ts=10.0):
+        return {
+            'sim': 'iracing',
+            'active': True,
+            'timestamp': int(wall_ts * 1000),
+            'speed': 42.0,
+            'x': 10.0,
+            'z': 20.0,
+            'lap': 1,
+            'trackName': 'Lime Rock Park',
+            'trackConfig': 'Grand Prix',
+            'carName': 'BMW M2 Racing (G87)',
+            'sessionType': 'Practice',
+        }
+
+    def test_guest_session_blocks_auto_recording_and_triggers_throttled_refresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, obs, data_dir = self._make_runtime(tmp)
+            try:
+                runtime.hub_sync._request_json = lambda *a, **kw: {
+                    'ok': True,
+                    'active_reservation_id': 'res-guest-1',
+                    'active_pilot_name': 'Invitado 18',
+                    'is_member_session': False,
+                }
+                res = runtime.hub_sync.send_heartbeat()
+                self.assertFalse(res['is_member_session'])
+                self.assertFalse(runtime.hub_sync.allows_auto_recording())
+
+                # Simulate driving packets under guest session -> OBS & recorder must stay idle
+                runtime.hub_sync._hb_wakeup.clear()
+                with runtime.lock:
+                    runtime.recorder.feed(self._iracing_row(10.0), wall=10.0)
+                    self.assertIsNone(runtime.recorder.meta)
+                    self.assertFalse(obs.owned)
+                    self.assertEqual(len(list(data_dir.glob('*.jsonl'))), 0)
+                    # Immediate on-demand refresh wakeup should have been signaled once
+                    self.assertTrue(runtime.hub_sync._hb_wakeup.is_set())
+
+                    # Second rapid packet within throttle window does not re-trigger
+                    runtime.hub_sync._hb_wakeup.clear()
+                    self.assertFalse(runtime.hub_sync.trigger_refresh_if_needed(min_interval=3.0))
+                    self.assertFalse(runtime.hub_sync._hb_wakeup.is_set())
+            finally:
+                runtime.close()
+
+    def test_member_session_records_and_stops_when_ended_or_switched_or_survives_network_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, obs, data_dir = self._make_runtime(tmp)
+            try:
+                state = {
+                    'resp': {
+                        'ok': True,
+                        'active_reservation_id': 'res-member-1',
+                        'active_pilot_name': 'Sebas',
+                        'is_member_session': True,
+                    },
+                    'fail': False,
+                }
+
+                def fake_hb(*_a, **_kw):
+                    if state['fail']:
+                        raise OSError('temporary network glitch')
+                    return dict(state['resp'])
+
+                runtime.hub_sync._request_json = fake_hb
+                runtime.hub_sync.send_heartbeat()
+                self.assertTrue(runtime.hub_sync.allows_auto_recording())
+
+                # Start member driving -> recorder opens session and tracks reservation id
+                with runtime.lock:
+                    runtime.recorder.feed(self._iracing_row(1.0), wall=1.0)
+                    self.assertIsNotNone(runtime.recorder.meta)
+                    sid = runtime.recorder.meta['id']
+                    self.assertEqual(runtime._recording_reservation_id, 'res-member-1')
+
+                # Transient network error on heartbeat MUST NOT stop active member recording
+                state['fail'] = True
+                self.assertIsNone(runtime.hub_sync.send_heartbeat())
+                self.assertTrue(runtime.hub_sync.allows_auto_recording())
+                self.assertTrue(runtime.pending.empty())
+
+                # Recover network with same member -> stays recording
+                state['fail'] = False
+                runtime.hub_sync.send_heartbeat()
+                self.assertTrue(runtime.pending.empty())
+
+                # Member session closes in Boxes (is_member_session=False) -> queues finish_recording
+                state['resp'] = {
+                    'ok': True,
+                    'active_reservation_id': None,
+                    'active_pilot_name': None,
+                    'is_member_session': False,
+                }
+                runtime.hub_sync.send_heartbeat()
+                task = runtime.pending.get_nowait()
+                self.assertEqual(task, ('finish_recording', 'hub-session-ended'))
+                # Process the queued task just as Runtime.run() does
+                with runtime.lock:
+                    runtime.recorder.finish(task[1])
+                self.assertIsNone(runtime.recorder.meta)
+                self.assertIsNone(runtime._recording_reservation_id)
+                self.assertTrue((data_dir / f'{sid}.json').is_file())
+
+                # Start second session for reservation A, then switch directly to reservation B -> finishes A
+                state['resp'] = {
+                    'ok': True,
+                    'active_reservation_id': 'res-member-A',
+                    'active_pilot_name': 'Piloto A',
+                    'is_member_session': True,
+                }
+                runtime.hub_sync.send_heartbeat()
+                with runtime.lock:
+                    runtime.recorder.feed(self._iracing_row(20.0), wall=20.0)
+                    self.assertEqual(runtime._recording_reservation_id, 'res-member-A')
+
+                state['resp'] = {
+                    'ok': True,
+                    'active_reservation_id': 'res-member-B',
+                    'active_pilot_name': 'Piloto B',
+                    'is_member_session': True,
+                }
+                runtime.hub_sync.send_heartbeat()
+                switch_task = runtime.pending.get_nowait()
+                self.assertEqual(switch_task, ('finish_recording', 'hub-session-ended'))
+            finally:
+                runtime.close()
+
+
 if __name__ == '__main__':
     unittest.main()
