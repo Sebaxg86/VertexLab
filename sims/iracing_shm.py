@@ -408,7 +408,7 @@ class IracingShmSource:
                         self.stop_disk_telemetry()
                     return
                 self._disk_owner = owner
-                want_start = self._disk_driving and (enabled is False or active is False)
+                want_start = (enabled is False) or (self._disk_driving and active is False)
             else:
                 want_start = enabled is False or (self._disk_driving and active is False)
             if self.auto_start_disk_telemetry and want_start:

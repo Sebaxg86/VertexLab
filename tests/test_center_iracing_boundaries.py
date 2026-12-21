@@ -192,6 +192,56 @@ class CenterIracingBoundaries(unittest.TestCase):
                                 input=json.dumps(cases), text=True, capture_output=True, check=True)
         self.assertEqual(json.loads(result.stdout), [True, False])
 
+    def test_ibt_startup_lag_and_tail_offset_reconcile_while_truncation_fails(self):
+        for label, samples in (
+            ('startup-lag-15', self.samples[15:]),
+            ('tail-offset-10', self.samples[:-10]),
+            ('both-small-edges', self.samples[15:-10]),
+        ):
+            with self.subTest(label=label):
+                meta, rows = reconcile_session_with_ibts(
+                    self.meta, self.rows, [self.builder.build_ibt(samples)],
+                )
+                self.assertEqual(meta['telemetrySource'], 'ibt')
+                self.assertEqual(len(rows), len(samples))
+
+        for label, samples in (
+            ('truncation-60', self.samples[60:]),
+            ('interior-hole', self.samples[:240] + self.samples[315:]),
+        ):
+            with self.subTest(label=label):
+                meta, rows = reconcile_session_with_ibts(
+                    self.meta, self.rows, [self.builder.build_ibt(samples)],
+                )
+                self.assertEqual((meta, rows), (self.meta, self.rows))
+
+    def test_member_prearms_disk_logging_in_garage_while_guest_stops(self):
+        owner = ('A', 1)
+        commands = []
+        src = IracingShmSource(
+            on_row=lambda *_: None,
+            disk_logging_gate=lambda: owner,
+            telem_broadcaster=lambda command: commands.append(command) or True,
+        )
+        src.reader.connected = True
+        garage_disabled = dict(active=False, isDiskLoggingEnabled=False, isDiskLoggingActive=False)
+        src._update_disk_logging(garage_disabled)
+        self.assertEqual(commands, [IRSDK_TELEM_CMD_START])
+
+        owner = None
+        garage_enabled = dict(active=False, isDiskLoggingEnabled=True, isDiskLoggingActive=False)
+        src._update_disk_logging(garage_enabled)
+        self.assertEqual(commands, [IRSDK_TELEM_CMD_START, IRSDK_TELEM_CMD_STOP])
+
+    def test_observed_ibt_accepts_ntfs_flush_within_15s_but_late_rejects_after_4s(self):
+        self.adapter.on_session_begin(self.meta)
+        first = self._file('observed.ibt', self.samples)
+        closed = self.adapter.on_session_finished(self.root, self.meta)
+        os.utime(first, (self.meta['ended'] + 8, self.meta['ended'] + 8))
+        late = self._file('late_after_grace.ibt', self.samples)
+        os.utime(late, (self.meta['ended'] + 5, self.meta['ended'] + 5))
+        self.assertEqual(self._find(closed), [first])
+
 
 if __name__ == '__main__':
     unittest.main()

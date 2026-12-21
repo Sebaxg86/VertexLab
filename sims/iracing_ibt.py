@@ -460,7 +460,7 @@ def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=Tr
         # A high global row count cannot compensate for a missing section between pits.
         # Allow two 60 Hz ticks of jitter. Older sparse imports may lack one endpoint.
         tolerance = 2 / 60 + edge_tol
-        edge_limit = tolerance if session_meta.get('reservationId') else 0.11
+        edge_limit = (0.5 + edge_tol) if session_meta.get('reservationId') else 0.11
         if times[0] - seg['stStart'] > edge_limit or seg['stEnd'] - times[-1] > edge_limit:
             return dict(session_meta), list(live_rows)
         idx = 0
@@ -578,7 +578,8 @@ def find_center_ibts(directories, meta, live_st_range, authorization):
                     continue
 
     def belongs_to_capture(path, stat, disk, info):
-        if not created - 1 <= stat.st_mtime <= deadline:
+        mtime_limit = deadline if path in late else (ended + max(IBT_FLUSH_GRACE_SECONDS, 15.0))
+        if not created - 1 <= stat.st_mtime <= mtime_limit:
             return False
         if any(meta.get(k) is not None and info.get(k) != meta[k] for k in ('trackId', 'carId')):
             return False
@@ -595,7 +596,7 @@ def find_center_ibts(directories, meta, live_st_range, authorization):
 
     matched = find_matching_ibts(
         directories, meta, started_after=created, live_st_range=live_st_range,
-        candidate_paths=paths | late, stability_seconds=0.2, timeout=1.0,
+        candidate_paths=paths | late, stability_seconds=0.25, timeout=1.5,
         candidate_filter=belongs_to_capture,
     )
     if late and authorization() != expected:

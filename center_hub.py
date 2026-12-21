@@ -177,7 +177,7 @@ def _clean_vertex_meta(meta):
         'sessionType', 'telemetrySource', 'iracingSessionId', 'iracingSubSessionId',
         'iracingSessionNum', 'incidents', 'officialRace', 'duration', 'created', 'ended',
         'shiftLights', 'sectors', 'originLatLon', 'events',
-        'videoQuarantined', 'videoQuarantineReason',
+        'videoQuarantined', 'videoQuarantineReason', 'ibtDiag',
     )
     cleaned = {k: meta[k] for k in keep if k in meta and meta[k] is not None}
     if meta.get('capturePausedAt') and meta.get('ended'):
@@ -224,7 +224,7 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.19',
+        agent_version='0.3.20',
         heartbeat_interval=5.0,
         http_opener=None,
         on_heartbeat=None,
@@ -715,6 +715,8 @@ class CenterHubSync:
         ):
             ibt_paths = []
             rec_meta = rec_rows = None
+            ibt_err = None
+            reconcile_enabled = bool(self.config.values.get('reconcileIbt', True))
             try:
                 from sims.iracing_ibt import find_center_ibts, reconcile_session_with_ibts
                 from sims.iracing_replay import candidate_iracing_telemetry_dirs
@@ -723,11 +725,24 @@ class CenterHubSync:
                 search_dirs = [Path(tel_dir)] if tel_dir else candidate_iracing_telemetry_dirs()
                 live_sts = [r['raceTime'] for r in rows if isinstance(r.get('raceTime'), (int, float))]
                 live_range = (min(live_sts), max(live_sts)) if live_sts else None
-                if self.config.values.get('reconcileIbt', True):
+                if reconcile_enabled:
                     ibt_paths = find_center_ibts(search_dirs, meta, live_range, self.capture_authorization)
                 if ibt_paths:
                     rec_meta, rec_rows = reconcile_session_with_ibts(meta, rows, ibt_paths)
+                    ended_ts = meta.get('ended')
+                    if (
+                        (not rec_meta or rec_meta.get('telemetrySource') != 'ibt')
+                        and isinstance(ended_ts, (int, float))
+                        and not isinstance(ended_ts, bool)
+                        and time.time() < float(ended_ts) + 10.0
+                    ):
+                        wait_s = min(1.5, max(0.3, float(ended_ts) + 10.0 - time.time()))
+                        time.sleep(wait_s)
+                        ibt_paths = find_center_ibts(search_dirs, meta, live_range, self.capture_authorization)
+                        if ibt_paths:
+                            rec_meta, rec_rows = reconcile_session_with_ibts(meta, rows, ibt_paths)
             except Exception as err:
+                ibt_err = err
                 logging.warning('Pre-upload .ibt reconciliation skipped for %s: %r', sid, err)
             if rec_meta and rec_meta.get('telemetrySource') == 'ibt' and rec_rows:
                 tmp_jsonl = jsonl_path.with_suffix('.jsonl.tmp')
@@ -736,7 +751,27 @@ class CenterHubSync:
                         out.write(json.dumps(row, ensure_ascii=False) + '\n')
                 os.replace(tmp_jsonl, jsonl_path)
                 meta, rows = rec_meta, rec_rows
+                meta.pop('ibtDiag', None)
                 logging.info('Pre-upload .ibt reconciliation upgraded session %s (%d rows)', sid, len(rows))
+            else:
+                if ibt_err is not None:
+                    ibt_diag = f'error:{type(ibt_err).__name__}'
+                elif not reconcile_enabled:
+                    ibt_diag = 'disabled'
+                elif not meta.get('ibtCandidates'):
+                    ibt_diag = 'no-candidates'
+                elif not ibt_paths:
+                    ibt_diag = 'no-match'
+                else:
+                    ibt_diag = 'coverage-rejected'
+                meta['ibtDiag'] = ibt_diag
+                logging.warning(
+                    'Pre-upload .ibt fallback to SHM for %s (%s, candidates=%d, matched=%d)',
+                    sid,
+                    ibt_diag,
+                    len(meta.get('ibtCandidates') or []),
+                    len(ibt_paths),
+                )
             # Freeze SHM too. A failed video upload must never switch telemetry on retry.
             meta['ibtCandidates'] = [str(p) for p in ibt_paths]
             meta.pop('ibtDiscoverUntil', None)
