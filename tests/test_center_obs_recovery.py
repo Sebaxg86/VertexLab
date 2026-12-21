@@ -299,3 +299,51 @@ class CenterObsRecoveryTests(unittest.TestCase):
                     self.assertEqual([c.args[0].split('/')[-1] for c in upload.call_args_list],
                                      ['telemetry', 'archive'])
                 self.assertTrue(backup.exists())
+
+    def test_terminal_pause_tolerates_small_encoder_drain_while_paused(self):
+        self.begin()
+        self.socket.duration = 10000
+        self.rec.pause()
+        self.socket.duration = 10350
+        self.rec.finish('hub-session-ended')
+        self.assertEqual(self.metadata()['videoPath'], 'recording.mp4')
+        self.assertNotIn('videoQuarantined', self.metadata())
+
+    def test_pause_settle_captures_post_drain_duration(self):
+        self.begin()
+        self.obs.ANCHOR_SAMPLES = 5
+        self.obs.PAUSE_SETTLE_POLL = 0
+        seq = iter([10000, 10066, 10100, 10100])
+        orig_anchor = self.obs.anchor
+
+        def draining_anchor():
+            self.socket.duration = next(seq, 10100)
+            return orig_anchor()
+
+        with patch.object(self.obs, 'anchor', side_effect=draining_anchor):
+            self.obs.pause()
+        self.assertEqual(self.obs._paused_duration, 10100)
+        self.rec.finish('hub-session-ended')
+        self.assertEqual(self.metadata()['videoPath'], 'recording.mp4')
+        self.assertNotIn('videoQuarantined', self.metadata())
+
+    def test_attach_video_clears_quarantine_and_enqueues_for_hub_upload(self):
+        self.begin()
+        self.socket.drop_ack = 'StopRecord'
+        self.rec.finish('hub-auth-lost')
+        self.watch_once()
+        self.assert_quarantined()
+        mp4 = self.root / 'recovered.mp4'
+        mp4.write_bytes(b'ftypmp42')
+        hub = CenterHubSync(self.config, self.root, lambda: {})
+        res = hub.attach_video_and_enqueue(self.sid, str(mp4))
+        self.assertTrue(res['ok'])
+        self.assertTrue(res['queued'])
+        updated = self.metadata()
+        self.assertEqual(updated['videoPath'], str(mp4.resolve()))
+        self.assertNotIn('videoQuarantined', updated)
+        self.assertNotIn('videoQuarantineReason', updated)
+        self.assertEqual(updated['syncState'], 'estimated')
+        queued_items = [q for q in hub._queue if q['external_session_id'] == self.sid]
+        self.assertEqual(len(queued_items), 1)
+        self.assertEqual(queued_items[0]['status'], 'pending')

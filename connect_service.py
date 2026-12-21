@@ -505,6 +505,13 @@ class ConnectRuntime(Runtime):
                 return self._configure_hub(body)
             if r.meta or r.obs.owned:
                 raise ValueError('Finaliza la sesión antes de cambiar la configuración')
+            if name == 'connect/hub-attach-video':
+                if not self.hub_sync:
+                    raise ValueError('Disponible solo en VertexConnect Center')
+                return self.hub_sync.attach_video_and_enqueue(
+                    body.get('externalSessionId'),
+                    body.get('videoPath'),
+                )
             if name == 'connect/udp':
                 self.bind_udp(body.get('port', 5301))
                 if self.config.values['complete']:

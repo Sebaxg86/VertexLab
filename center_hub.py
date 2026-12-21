@@ -6,6 +6,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -176,6 +177,7 @@ def _clean_vertex_meta(meta):
         'sessionType', 'telemetrySource', 'iracingSessionId', 'iracingSubSessionId',
         'iracingSessionNum', 'incidents', 'officialRace', 'duration', 'created', 'ended',
         'shiftLights', 'sectors', 'originLatLon', 'events',
+        'videoQuarantined', 'videoQuarantineReason',
     )
     cleaned = {k: meta[k] for k in keep if k in meta and meta[k] is not None}
     if meta.get('capturePausedAt') and meta.get('ended'):
@@ -222,7 +224,7 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.18',
+        agent_version='0.3.19',
         heartbeat_interval=5.0,
         http_opener=None,
         on_heartbeat=None,
@@ -403,6 +405,40 @@ class CenterHubSync:
             self._save_queue_locked()
         self._wakeup.set()
         return True
+
+    def attach_video_and_enqueue(self, external_session_id, video_path):
+        sid = str(external_session_id or '').strip()
+        if not re.fullmatch(r'[0-9a-f]{32}', sid):
+            raise ValueError('ID de sesión inválido')
+        meta_path = self.data_dir / f'{sid}.json'
+        jsonl_path = self.data_dir / f'{sid}.jsonl'
+        if not meta_path.is_file() or not jsonl_path.is_file():
+            raise ValueError(f'No se encontraron los archivos locales de la sesión {sid}')
+        raw_video = str(video_path or '').strip()
+        if not raw_video:
+            raise ValueError('Indica la ruta del archivo MP4')
+        resolved = Path(raw_video).expanduser().resolve()
+        if not resolved.is_file() or resolved.suffix.lower() != '.mp4':
+            raise ValueError(f'No se encontró el archivo MP4: {resolved}')
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        if not isinstance(meta, dict) or not meta.get('reservationId'):
+            raise ValueError('La sesión no tiene reservationId asociado')
+        meta['videoPath'] = str(resolved)
+        meta.pop('videoQuarantined', None)
+        meta.pop('videoQuarantineReason', None)
+        if meta.get('syncState') == 'error' and meta.get('syncSegments'):
+            meta['syncState'] = 'estimated'
+        _atomic_write_json(meta_path, meta)
+        with self._lock:
+            self._queue = [row for row in self._queue if row.get('external_session_id') != sid]
+            self._save_queue_locked()
+        queued = self.enqueue_session(meta)
+        return {
+            'ok': True,
+            'externalSessionId': sid,
+            'videoPath': str(resolved),
+            'queued': bool(queued),
+        }
 
     def unblock_auth_queue(self):
         changed = False

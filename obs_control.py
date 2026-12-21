@@ -152,6 +152,9 @@ class OBS:
     STATE_POLL = .05
     ANCHOR_SAMPLES = 5
     ANCHOR_INTERVAL = .01
+    PAUSE_DRAIN_TOLERANCE_MS = 1500
+    PAUSE_SETTLE_POLL = .05
+    PAUSE_SETTLE_ROUNDS = 4
     def __init__(self):
         self.ws = None
         self.owned = False
@@ -199,11 +202,17 @@ class OBS:
             raise ValueError('OBS no confirmó el estado de la grabación')
         active = status['outputActive']
         duration = status.get('outputDuration')
-        if self._paused_duration is not None and (not active or status.get('outputPaused') is not True
-                                                   or duration != self._paused_duration):
-            # The end of a garage pause can be used as the last recorded instant
-            # only when OBS did not append any frames while we were paused.
-            self.pause_interrupted = True
+        if self._paused_duration is not None:
+            if not active or status.get('outputPaused') is not True:
+                # The end of a garage pause can be used as the last recorded instant
+                # only when OBS remained paused.
+                self.pause_interrupted = True
+            elif isinstance(duration, (int, float)):
+                # NVENC/AAC can flush a few queued frames right after reporting
+                # outputPaused=True; only quarantine real unpauses or large jumps.
+                delta = duration - self._paused_duration
+                if delta < -250 or delta > self.PAUSE_DRAIN_TOLERANCE_MS:
+                    self.pause_interrupted = True
         if active and isinstance(duration, (int, float)) and duration + 500 < self._owned_duration:
             # An output can be replaced even while the socket remains open.
             self.owned = False
@@ -1124,6 +1133,16 @@ class OBS:
         if not status.get('outputPaused'):
             self.request('PauseRecord')
         anchor = self.wait_state(True, True, 'OBS no confirmó la pausa; revisa el modo de salida')
+        if self.ANCHOR_SAMPLES > 1:
+            for _ in range(self.PAUSE_SETTLE_ROUNDS):
+                time.sleep(self.PAUSE_SETTLE_POLL)
+                sample = self.anchor()
+                if not sample['active'] or not sample['paused']:
+                    break
+                if sample['video'] == anchor['video']:
+                    anchor = sample
+                    break
+                anchor = sample
         self._paused_duration = self.last_record_status['outputDuration']
         return anchor
 
@@ -1152,6 +1171,7 @@ class OBS:
         self.wait_state(False, message='OBS no confirmó la finalización del archivo', timeout=15.0)
         self.owned = False
         self.stop_pending = False
+        self._paused_duration = None
         self._owned_duration = 0
         self.external_recording = False
         self.external_paused = False
