@@ -210,50 +210,134 @@ def _build_ibt_session_meta(ibt, rows, projector_origin=None):
     return meta
 
 
+def _same_iracing_context(a, b):
+    for key in ('sessionNum', 'iracingSessionId', 'iracingSubSessionId'):
+        va = a.get(key)
+        vb = b.get(key)
+        if va is not None and vb is not None and va != vb:
+            return False
+    return True
+
+
+def _median_step(rows, start_idx, end_idx):
+    dts = []
+    limit = min(end_idx, start_idx + 20)
+    for i in range(start_idx + 1, limit + 1):
+        dt = rows[i]['t'] - rows[i - 1]['t']
+        if is_finite_number(dt) and dt > 0:
+            dts.append(float(dt))
+    if not dts:
+        return 1.0 / 60.0
+    dts.sort()
+    mid = dts[len(dts) // 2]
+    return max(1.0 / 60.0, min(1.0, mid))
+
+
 def _attach_official_lap_times(rows):
     """Stamp iRacing's sub-tick official LapLastLapTime onto the closing row of each completed lap."""
     if not rows:
         return rows
-    # Partition into contiguous lap runs (splitting on lap change or pause/teleport break).
+    # Partition into contiguous lap runs (splitting on lap change, pause/teleport break, clock reset, or context change).
     runs = []
     start = 0
     for i in range(1, len(rows)):
         prev, cur = rows[i - 1], rows[i]
         step = math.hypot(cur['x'] - prev['x'], cur['z'] - prev['z'])
+        prev_rt, cur_rt = prev.get('raceTime'), cur.get('raceTime')
+        rt_reset = is_finite_number(prev_rt) and is_finite_number(cur_rt) and (cur_rt + 1e-3 < prev_rt)
         split = (
             cur['lap'] != prev['lap']
             or cur['timestamp'] < prev['timestamp']
             or cur.get('breakBefore')
             or cur['t'] - prev['t'] > 1.0
             or step > 100.0
+            or rt_reset
+            or not _same_iracing_context(prev, cur)
         )
         if split:
             runs.append((start, i - 1))
             start = i
     runs.append((start, len(rows) - 1))
 
+    # Flag rollback pairs before official timing so neither fragment receives an official lap time.
+    rollback_runs = set()
+    for idx in range(1, len(runs)):
+        ps0, pe0 = runs[idx - 1]
+        cs0, ce0 = runs[idx]
+        p_end, c_start = rows[pe0], rows[cs0]
+        if c_start['lap'] >= p_end['lap']:
+            continue
+        if not _same_iracing_context(p_end, c_start):
+            continue
+        if c_start.get('breakBefore') or c_start['timestamp'] < p_end['timestamp']:
+            continue
+        dt = c_start['t'] - p_end['t']
+        step = math.hypot(c_start['x'] - p_end['x'], c_start['z'] - p_end['z'])
+        p_rt, c_rt = p_end.get('raceTime'), c_start.get('raceTime')
+        rt_reset = is_finite_number(p_rt) and is_finite_number(c_rt) and (c_rt + 1e-3 < p_rt)
+        if not (0.0 <= dt <= 1.0 and step <= 100.0 and not rt_reset):
+            continue
+        p_pct, c_pct = p_end.get('lapDistPct'), c_start.get('lapDistPct')
+        wrapped = (
+            is_finite_number(p_pct) and is_finite_number(c_pct)
+            and p_pct >= 0.85 and c_pct <= 0.15
+        )
+        if not wrapped:
+            rollback_runs.add(idx - 1)
+            rollback_runs.add(idx)
+
     for idx in range(len(runs) - 1):
+        if idx in rollback_runs or (idx + 1) in rollback_runs:
+            continue
         s0, e0 = runs[idx]
         s1, e1 = runs[idx + 1]
         r_end, r_next = rows[e0], rows[s1]
-        # Only cross-check continuous S/F crossings into the next lap.
+        if not _same_iracing_context(r_end, r_next):
+            continue
         step = math.hypot(r_next['x'] - r_end['x'], r_next['z'] - r_end['z'])
-        if r_next.get('breakBefore') or (r_next['t'] - r_end['t']) > 1.0 or step > 100.0:
+        p_rt, n_rt = r_end.get('raceTime'), r_next.get('raceTime')
+        rt_reset = is_finite_number(p_rt) and is_finite_number(n_rt) and (n_rt + 1e-3 < p_rt)
+        if r_next.get('breakBefore') or not (0.0 <= r_next['t'] - r_end['t'] <= 1.0) or step > 100.0 or rt_reset:
             continue
         if r_next['lap'] != r_end['lap'] + 1:
             continue
+        p_pct, n_pct = r_end.get('lapDistPct'), r_next.get('lapDistPct')
+        if is_finite_number(p_pct) and is_finite_number(n_pct) and not (p_pct >= 0.85 and n_pct <= 0.15):
+            continue
+
         baseline_last = r_end.get('lapLastTime')
-        measured_dur = max(r_end['t'] - rows[s0]['t'], r_end.get('lapTime') or 0.0)
-        # Scan up to 2 seconds into the new lap for iRacing's published LapLastLapTime.
+        base_completed = r_end.get('lapCompleted')
+        measured_dur = r_next['t'] - rows[s0]['t']
+        if measured_dur <= 0:
+            measured_dur = r_end['t'] - rows[s0]['t']
+        dt_step = _median_step(rows, s0, e0)
+        tol = max(0.35, min(1.5, 4.0 * max(dt_step, 1.0 / 60.0) + 0.005 * max(measured_dur, 0.0)))
+        identical_tol = max(0.10, 2.5 * dt_step)
         t_limit = r_next['t'] + 2.0
+
         for j in range(s1, e1 + 1):
             cand = rows[j]
             if cand['t'] > t_limit:
                 break
+            cand_completed = cand.get('lapCompleted')
+            completed_inc = (
+                isinstance(base_completed, int) and not isinstance(base_completed, bool)
+                and isinstance(cand_completed, int) and not isinstance(cand_completed, bool)
+                and cand_completed > base_completed
+            )
+            raw_last = cand.get('lapLastTimeRaw')
+            if is_finite_number(raw_last) and raw_last < 0.0 and (completed_inc or cand['t'] >= r_next['t'] + 0.4):
+                break
             val = cand.get('lapLastTime')
-            if is_finite_number(val) and val > 0 and (baseline_last is None or abs(val - baseline_last) > 1e-5):
-                if abs(val - measured_dur) <= 5.0:
+            if not (is_finite_number(val) and val > 0):
+                continue
+            if baseline_last is None or abs(val - baseline_last) > 1e-5:
+                if abs(val - measured_dur) <= tol:
                     r_end['officialLapTime'] = round(float(val), 6)
+                break
+            # Consecutive identical official lap times: require lapCompleted increment or settle delay + tight tolerance.
+            if (completed_inc or cand['t'] >= r_next['t'] + 0.5) and abs(val - measured_dur) <= identical_tol:
+                r_end['officialLapTime'] = round(float(val), 6)
                 break
     return rows
 

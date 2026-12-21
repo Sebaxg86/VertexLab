@@ -85,7 +85,9 @@ DriverInfo:
 STANDARD_VARS = (
     ('SessionTime', VAR_TYPE_DOUBLE, 1, False, 's', 'Seconds since session start'),
     ('SessionNum', VAR_TYPE_INT, 1, False, '', 'Session number'),
+    ('SessionFlags', VAR_TYPE_INT, 1, False, '', 'Session flags bitfield'),
     ('Lap', VAR_TYPE_INT, 1, False, '', 'Laps started count'),
+    ('LapCompleted', VAR_TYPE_INT, 1, False, '', 'Laps completed count'),
     ('LapCurrentLapTime', VAR_TYPE_FLOAT, 1, False, 's', 'Estimate of players current lap time'),
     ('LapLastLapTime', VAR_TYPE_FLOAT, 1, False, 's', 'Players last lap time'),
     ('LapDist', VAR_TYPE_FLOAT, 1, False, 'm', 'Meters traveled from S/F this lap'),

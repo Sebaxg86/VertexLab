@@ -1,5 +1,50 @@
 /* Same lap/distance rules as telemetry.analyze; no inferred missing readings. */
 (function(root){
+  const isFin=v=>typeof v==='number'&&Number.isFinite(v);
+  function sameIracingContext(a,b){
+    for(const key of ['sessionNum','iracingSessionId','iracingSubSessionId']){
+      const va=a?.[key],vb=b?.[key];
+      if(va!=null&&vb!=null&&va!==vb)return false;
+    }
+    return true;
+  }
+  function medianStep(rows){
+    const dts=[],limit=Math.min(rows.length,21);
+    for(let i=1;i<limit;i++){
+      const dt=rows[i].t-rows[i-1].t;
+      if(isFin(dt)&&dt>0)dts.push(dt);
+    }
+    if(!dts.length)return 1/60;
+    dts.sort((a,b)=>a-b);
+    return Math.max(1/60,Math.min(1,dts[Math.floor(dts.length/2)]));
+  }
+  function inferTrackLengthM(laps){
+    for(const lap of laps){
+      for(const r of lap.rows){
+        if(isFin(r.trackLengthM)&&r.trackLengthM>0)return r.trackLengthM;
+      }
+    }
+    const ratios=[];
+    for(const lap of laps){
+      for(const r of lap.rows){
+        if(isFin(r.lapDistPct)&&isFin(r.lapDist)&&r.lapDistPct>=0.5&&r.lapDist>100){
+          ratios.push(r.lapDist/r.lapDistPct);
+        }
+      }
+    }
+    if(ratios.length){
+      ratios.sort((a,b)=>a-b);
+      return ratios[Math.floor(ratios.length/2)];
+    }
+    let maxSpan=0;
+    for(const lap of laps){
+      const lrows=lap.rows;
+      if(lrows.length<2)continue;
+      const p0=lrows[0].lapDistPct,p1=lrows.at(-1).lapDistPct,dEnd=lrows.at(-1).d;
+      if(isFin(p0)&&isFin(p1)&&p0<=0.05&&p1>=0.95&&isFin(dEnd)&&dEnd>maxSpan)maxSpan=dEnd;
+    }
+    return maxSpan>100?maxSpan:null;
+  }
   class LapBuilder{
     constructor(){this.laps=[];this.previousTime=-Infinity;this.count=0;this.isIracing=false;}
     push(raw){
@@ -10,7 +55,9 @@
       let lap=this.laps.at(-1),previous=lap?.rows.at(-1);
       const step0=previous?Math.hypot(raw.x-previous.x,raw.z-previous.z):0;
       const gap0=!!(previous&&(raw.breakBefore||raw.t-previous.t>1||step0>100));
-      if(!lap||raw.lap!==lap.number||raw.timestamp<previous.timestamp||(this.isIracing&&gap0)){
+      const rtReset=!!(previous&&isFin(previous.raceTime)&&isFin(raw.raceTime)&&(raw.raceTime+1e-3<previous.raceTime));
+      const ctxChanged=!!(previous&&!sameIracingContext(previous,raw));
+      if(!lap||raw.lap!==lap.number||raw.timestamp<previous.timestamp||(this.isIracing&&(gap0||rtReset||ctxChanged))){
         lap={number:raw.lap,rows:[],partial:true,id:this.laps.length};this.laps.push(lap);previous=null;
       }
       const row={...raw};
@@ -29,7 +76,7 @@
           if(i+1<this.laps.length&&isPitOnly(cur)){
             const nxt=this.laps[i+1],cEnd=cur.rows.at(-1),nStart=nxt.rows[0];
             const dt=nStart.t-cEnd.t,step=Math.hypot(nStart.x-cEnd.x,nStart.z-cEnd.z);
-            if(!nStart.breakBefore&&dt>=0&&dt<=1&&step<=100&&Number.isFinite(cEnd.lapDistPct)&&cEnd.lapDistPct>=0.90&&Number.isFinite(nStart.lapDistPct)&&nStart.lapDistPct<=0.05){
+            if(sameIracingContext(cEnd,nStart)&&nxt.number>=cur.number&&!nStart.breakBefore&&dt>=0&&dt<=1&&step<=100&&isFin(cEnd.lapDistPct)&&cEnd.lapDistPct>=0.90&&isFin(nStart.lapDistPct)&&nStart.lapDistPct<=0.05){
               const rebuilt=[];
               for(const src of cur.rows.concat(nxt.rows)){
                 const r={...src},p=rebuilt.at(-1);
@@ -46,55 +93,120 @@
         const filtered=merged.filter(item=>!isParkedPitBox(item));
         this.laps=filtered.length?filtered:merged;
       }
-      const extractOfficial=index=>{
-        const lrows=this.laps[index].rows;
-        for(let j=lrows.length-1;j>=0;j--){
-          const val=lrows[j].officialLapTime;
-          if(Number.isFinite(val)&&val>0)return val;
-        }
-        if(this.isIracing&&index+1<this.laps.length){
-          const rEnd=lrows.at(-1),nxtRows=this.laps[index+1].rows,rNext=nxtRows[0];
-          const step=Math.hypot(rNext.x-rEnd.x,rNext.z-rEnd.z);
-          if(!rNext.breakBefore&&rNext.t-rEnd.t>=0&&rNext.t-rEnd.t<=1&&step<=100){
-            const baseline=rEnd.lapLastTime;
-            let maxLt=0;for(const r of lrows)if(Number.isFinite(r.lapTime)&&r.lapTime>maxLt)maxLt=r.lapTime;
-            const dur=Math.max(rEnd.t-lrows[0].t,maxLt),limitT=rNext.t+2;
-            for(const cand of nxtRows){
-              if(cand.t>limitT)break;
-              const val=cand.lapLastTime;
-              if(Number.isFinite(val)&&val>0&&(baseline==null||Math.abs(val-baseline)>1e-5)){
-                if(Math.abs(val-dur)<=5)return val;
-                break;
-              }
+
+      // Explicit iRacing rollback detection BEFORE official timing and BEFORE renumbering.
+      if(this.isIracing&&this.laps.length>1){
+        for(let i=1;i<this.laps.length;i++){
+          const prevLap=this.laps[i-1],curLap=this.laps[i];
+          if(curLap.number>=prevLap.number)continue;
+          const pEnd=prevLap.rows.at(-1),cStart=curLap.rows[0];
+          if(!sameIracingContext(pEnd,cStart))continue;
+          if(cStart.breakBefore||cStart.timestamp<pEnd.timestamp)continue;
+          const dt=cStart.t-pEnd.t,step=Math.hypot(cStart.x-pEnd.x,cStart.z-pEnd.z);
+          const rtReset=isFin(pEnd.raceTime)&&isFin(cStart.raceTime)&&(cStart.raceTime+1e-3<pEnd.raceTime);
+          if(!(dt>=0&&dt<=1&&step<=100&&!rtReset))continue;
+          const wrapped=isFin(pEnd.lapDistPct)&&isFin(cStart.lapDistPct)&&pEnd.lapDistPct>=0.85&&cStart.lapDistPct<=0.15;
+          if(!wrapped){
+            for(const target of [prevLap,curLap]){
+              target.lapRollback=true;
+              target.invalid=true;
+              target.partial=true;
+              target.recordEligible=false;
+              target.invalidReason='lap_rollback';
             }
           }
         }
-        return null;
+      }
+
+      const trackLenM=this.isIracing?inferTrackLengthM(this.laps):null;
+
+      const isValidCrossing=index=>{
+        if(index+1>=this.laps.length)return false;
+        const curLap=this.laps[index],nextLap=this.laps[index+1];
+        if(curLap.lapRollback||nextLap.lapRollback)return false;
+        if(nextLap.number!==curLap.number+1)return false;
+        const rEnd=curLap.rows.at(-1),rNext=nextLap.rows[0];
+        if(!sameIracingContext(rEnd,rNext))return false;
+        if(rNext.breakBefore)return false;
+        if(isFin(rEnd.raceTime)&&isFin(rNext.raceTime)&&(rNext.raceTime+1e-3<rEnd.raceTime))return false;
+        const dt=rNext.t-rEnd.t,step=Math.hypot(rNext.x-rEnd.x,rNext.z-rEnd.z);
+        if(!(dt>=0&&dt<=1&&step<=100))return false;
+        if(isFin(rEnd.lapDistPct)&&isFin(rNext.lapDistPct)&&!(rEnd.lapDistPct>=0.85&&rNext.lapDistPct<=0.15))return false;
+        return true;
       };
-      const isComplete=(index,official=null)=>{
+
+      const extractOfficial=index=>{
+        const lap=this.laps[index],lrows=lap.rows;
+        if(this.isIracing&&lap.lapRollback)return {official:null,sdkInvalidated:false};
+        if(!this.isIracing){
+          for(let j=lrows.length-1;j>=0;j--){
+            const val=lrows[j].officialLapTime;
+            if(isFin(val)&&val>0)return {official:val,sdkInvalidated:false};
+          }
+          return {official:null,sdkInvalidated:false};
+        }
+        const crossing=isValidCrossing(index);
+        const rEnd=lrows.at(-1);
+        const rNext=crossing?this.laps[index+1].rows[0]:null;
+        let measuredDur=rNext?(rNext.t-lrows[0].t):(rEnd.t-lrows[0].t);
+        if(measuredDur<=0){
+          let maxLt=0;for(const r of lrows)if(isFin(r.lapTime)&&r.lapTime>maxLt)maxLt=r.lapTime;
+          measuredDur=maxLt;
+        }
+        const dtStep=medianStep(lrows);
+        const tol=Math.max(0.35,Math.min(1.5,4*Math.max(dtStep,1/60)+0.005*Math.max(measuredDur,0)));
+        const identicalTol=Math.max(0.10,2.5*dtStep);
+        let sdkInvalidated=false;
+
+        for(let j=lrows.length-1;j>=0;j--){
+          const val=lrows[j].officialLapTime;
+          if(isFin(val)&&val>0){
+            if(Math.abs(val-measuredDur)<=tol)return {official:val,sdkInvalidated:false};
+            break;
+          }
+        }
+        if(crossing){
+          const nxtRows=this.laps[index+1].rows;
+          const baseline=rEnd.lapLastTime;
+          const baseCompleted=rEnd.lapCompleted;
+          const limitT=rNext.t+2;
+          for(const cand of nxtRows){
+            if(cand.t>limitT)break;
+            const completedInc=Number.isInteger(baseCompleted)&&Number.isInteger(cand.lapCompleted)&&cand.lapCompleted>baseCompleted;
+            const rawLast=cand.lapLastTimeRaw;
+            if(isFin(rawLast)&&rawLast<0&&(completedInc||cand.t>=rNext.t+0.4)){
+              sdkInvalidated=true;
+              break;
+            }
+            const val=cand.lapLastTime;
+            if(!(isFin(val)&&val>0))continue;
+            if(baseline==null||Math.abs(val-baseline)>1e-5){
+              if(Math.abs(val-measuredDur)<=tol)return {official:val,sdkInvalidated:false};
+              break;
+            }
+            if((completedInc||cand.t>=rNext.t+0.5)&&Math.abs(val-measuredDur)<=identicalTol){
+              return {official:val,sdkInvalidated:false};
+            }
+          }
+        }
+        return {official:null,sdkInvalidated};
+      };
+
+      const isCompleteNonIracing=index=>{
         const lap=this.laps[index],lrows=lap.rows;
         if(lrows.length<2||lrows.some(row=>row.gap)||lap.outlap)return false;
         const firstPct=lrows[0].lapDistPct,lastPct=lrows.at(-1).lapDistPct,firstSurface=lrows[0].trackSurface;
-        if((Number.isFinite(firstPct)&&firstPct>0.05)||firstSurface===1||firstSurface===2)return false;
-        if(Number.isFinite(lastPct)&&lastPct<0.90)return false;
-        if((index>0||this.isIracing)&&index<this.laps.length-1){
-          if(!this.isIracing)return true;
-          if(index===0&&!(Number.isFinite(lrows[0].lapTime)&&lrows[0].lapTime>=0&&lrows[0].lapTime<=1&&
-            lrows.some(r=>Number.isFinite(r.lapTime)&&r.lapTime>0)))return false;
-          if(Number.isFinite(official)&&official>0)return true;
-          const nextLap=this.laps[index+1],rEnd=lrows.at(-1),nStart=nextLap.rows[0];
-          const dt=nStart.t-rEnd.t,step=Math.hypot(nStart.x-rEnd.x,nStart.z-rEnd.z);
-          const pctResetOk=!Number.isFinite(nStart.lapDistPct)||nStart.lapDistPct<=0.05;
-          return nextLap.number===lap.number+1&&!nStart.breakBefore&&dt>=0&&dt<=1&&step<=100&&pctResetOk;
-        }
+        if((isFin(firstPct)&&firstPct>0.05)||firstSurface===1||firstSurface===2)return false;
+        if(isFin(lastPct)&&lastPct<0.90)return false;
+        if(index>0&&index<this.laps.length-1)return true;
         const lt0=lrows[0].lapTime;
         let maxLt=0;
-        for(const r of lrows)if(Number.isFinite(r.lapTime)&&r.lapTime>maxLt)maxLt=r.lapTime;
-        if(!Number.isFinite(lt0)||maxLt<=0)return false;
+        for(const r of lrows)if(isFin(r.lapTime)&&r.lapTime>maxLt)maxLt=r.lapTime;
+        if(!isFin(lt0)||maxLt<=0)return false;
         if(index===0&&this.laps.length>1)return lt0>=0&&lt0<=1&&this.laps[1].number!==lap.number;
         if(index===this.laps.length-1){
           if(!(lt0>=0&&lt0<=1))return false;
-          const lineRow=index>0?lrows[0]:(lrows.find(r=>Number.isFinite(r.lapTime)&&r.lapTime>0)||lrows[0]);
+          const lineRow=index>0?lrows[0]:(lrows.find(r=>isFin(r.lapTime)&&r.lapTime>0)||lrows[0]);
           const closeDist=Math.hypot(lrows.at(-1).x-lineRow.x,lrows.at(-1).z-lineRow.z);
           const lapD=lrows.at(-1).d;
           let refD=0;
@@ -104,11 +216,122 @@
         }
         return false;
       };
+
+      const medianPctStep=lrows=>{
+        const dps=[],limit=Math.min(lrows.length,21);
+        for(let i=1;i<limit;i++){
+          const p0=lrows[i-1].lapDistPct,p1=lrows[i].lapDistPct;
+          if(isFin(p0)&&isFin(p1)){const dp=p1-p0;if(dp>0&&dp<0.2)dps.push(dp);}
+        }
+        if(!dps.length)return 0;
+        dps.sort((a,b)=>a-b);
+        return dps[Math.floor(dps.length/2)];
+      };
+
+      const classifyIracing=(index,official,sdkInvalidated)=>{
+        const lap=this.laps[index],lrows=lap.rows,r0=lrows[0],r1=lrows.at(-1);
+        const dtStep=medianStep(lrows),pctStep=medianPctStep(lrows);
+        const isRollback=!!lap.lapRollback;
+        const isOutlap=!!(lap.outlap||r0.trackSurface===1||r0.trackSurface===2||r0.onPitRoad);
+        if(isOutlap)lap.outlap=true;
+        const pitRoad=lrows.slice(1).some(r=>r.onPitRoad||r.trackSurface===1||r.trackSurface===2);
+        const hasGap=lrows.length<2||lrows.some(r=>r.gap);
+
+        const lt0=r0.lapTime;
+        let maxLt=0;for(const r of lrows)if(isFin(r.lapTime)&&r.lapTime>maxLt)maxLt=r.lapTime;
+        const startSpeedMs=isFin(r0.speed)?Math.max(0,r0.speed)/3.6:0;
+        const endSpeedMs=isFin(r1.speed)?Math.max(0,r1.speed)/3.6:0;
+        const standingStart=(index===0&&startSpeedMs<(10/3.6)&&isFin(lt0)&&lt0>=0&&lt0<=1.5);
+
+        let clockMismatch=false;
+        const rawLt0=r0.lapCurrentTimeRaw;
+        if(isFin(rawLt0)){
+          if(rawLt0<0){
+            if(!lrows.slice(1).some(r=>r.t<=r0.t+1&&isFin(r.lapCurrentTimeRaw)&&r.lapCurrentTimeRaw>=0))clockMismatch=true;
+          }else if(rawLt0>2){
+            if(!lrows.slice(1).some(r=>r.t<=r0.t+1&&isFin(r.lapCurrentTimeRaw)&&r.lapCurrentTimeRaw>=0&&r.lapCurrentTimeRaw<=2))clockMismatch=true;
+          }
+        }
+        if(isFin(lt0)&&!(lt0>=0&&lt0<=Math.max(1.5,3*dtStep)))clockMismatch=true;
+        if((!isFin(lt0)||maxLt<=0)&&official===null&&index===this.laps.length-1)clockMismatch=true;
+
+        const firstPct=r0.lapDistPct,lastPct=r1.lapDistPct;
+        let startOk=true;
+        if(isFin(firstPct)){
+          if(standingStart)startOk=(firstPct<=0.15||firstPct>=0.85);
+          else if(trackLenM!==null){
+            const maxStartM=Math.max(65,Math.min(150,startSpeedMs*Math.max(dtStep,1/60)*6+45));
+            startOk=(firstPct*trackLenM<=maxStartM)||(pctStep>0&&firstPct<=pctStep*1.25&&firstPct<=0.05);
+          }else startOk=(firstPct<=0.025);
+        }
+        let endOk=true;
+        if(isFin(lastPct)){
+          if(trackLenM!==null){
+            const maxEndM=Math.max(75,Math.min(180,endSpeedMs*Math.max(dtStep,1/60)*6+55));
+            endOk=((1-lastPct)*trackLenM<=maxEndM)||(pctStep>0&&(1-lastPct)<=pctStep*1.25&&lastPct>=0.95);
+          }else endOk=(lastPct>=(dtStep>=0.4?0.94:0.96));
+        }
+
+        let crossingOk=false;
+        if(index<this.laps.length-1){
+          if(isValidCrossing(index)){
+            const nStart=this.laps[index+1].rows[0],nPct=nStart.lapDistPct;
+            const nSpeedMs=isFin(nStart.speed)?Math.max(0,nStart.speed)/3.6:0;
+            if(isFin(nPct)){
+              if(trackLenM!==null){
+                const nMaxM=Math.max(65,Math.min(150,nSpeedMs*Math.max(dtStep,1/60)*6+45));
+                crossingOk=(nPct*trackLenM<=nMaxM);
+              }else crossingOk=(nPct<=0.025);
+            }else crossingOk=true;
+          }
+          if(index===0&&!(isFin(lt0)&&lt0>=0&&lt0<=Math.max(1.5,3*dtStep)&&maxLt>0))crossingOk=false;
+        }else if(isFin(lt0)&&lt0>=0&&lt0<=Math.max(1.5,3*dtStep)&&maxLt>0){
+          const lineRow=index>0?r0:(lrows.find(r=>isFin(r.lapTime)&&r.lapTime>0)||r0);
+          const closeDist=Math.hypot(r1.x-lineRow.x,r1.z-lineRow.z);
+          const lapD=r1.d;
+          let refD=0;
+          for(let j=0;j<this.laps.length-1;j++){const pr=this.laps[j].rows;if(pr.length>1&&pr.at(-1).d>100)refD=pr.at(-1).d;}
+          if(refD>0)crossingOk=closeDist<=60&&lapD>=refD*.85;
+          else crossingOk=lapD>=200&&maxLt>=10&&closeDist<=60;
+        }
+
+        const invalid=isRollback||clockMismatch||sdkInvalidated;
+        const partial=isRollback||invalid||isOutlap||pitRoad||hasGap||!startOk||!endOk||!crossingOk;
+        const timingSource=official!==null?'official':'estimated';
+        const recordEligible=!partial&&!isOutlap&&!invalid&&!isRollback&&timingSource==='official';
+
+        let invalidReason=null;
+        if(isRollback)invalidReason='lap_rollback';
+        else if(isOutlap)invalidReason='outlap';
+        else if(pitRoad)invalidReason='pit_road';
+        else if(hasGap)invalidReason='gap';
+        else if(clockMismatch)invalidReason='clock_mismatch';
+        else if(sdkInvalidated)invalidReason='sdk_invalidated';
+        else if(!startOk||!endOk)invalidReason='incomplete_coverage';
+        else if(!crossingOk)invalidReason='unconfirmed_crossing';
+        else if(timingSource!=='official')invalidReason='no_official_time';
+
+        lap.lapRollback=isRollback;
+        lap.invalid=invalid;
+        lap.partial=partial;
+        lap.timingSource=timingSource;
+        lap.recordEligible=recordEligible;
+        lap.invalidReason=invalidReason;
+      };
+
       this.laps.forEach((lap,i)=>{
-        const official=extractOfficial(i);
+        const {official,sdkInvalidated}=extractOfficial(i);
         if(official!==null)lap.officialTime=official;
-        if(this.isIracing&&(lap.rows[0].trackSurface===1||lap.rows[0].trackSurface===2))lap.outlap=true;
-        lap.partial=!isComplete(i,official);
+        if(this.isIracing){
+          classifyIracing(i,official,sdkInvalidated);
+        }else{
+          lap.partial=!isCompleteNonIracing(i);
+          lap.lapRollback=false;
+          lap.invalid=false;
+          lap.timingSource=official!==null?'official':'estimated';
+          lap.recordEligible=!lap.partial&&!lap.outlap;
+          lap.invalidReason=lap.partial?'incomplete':null;
+        }
       });
       this.laps.forEach((lap,i)=>{
         lap.id=i;

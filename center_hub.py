@@ -165,6 +165,10 @@ def _extract_laps(rows):
             'milliseconds': min(ms, 3_600_000),
             'outlap': bool(item.get('outlap')),
             'partial': bool(item.get('partial')),
+            'invalid': bool(item.get('invalid')),
+            'record_eligible': bool(item.get('recordEligible')),
+            'invalid_reason': item.get('invalidReason') if isinstance(item.get('invalidReason'), str) else None,
+            'timing_source': item.get('timingSource') if item.get('timingSource') in ('official', 'estimated', 'legacy') else 'estimated',
         })
     return laps
 
@@ -224,7 +228,7 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.20',
+        agent_version='0.3.21',
         heartbeat_interval=5.0,
         http_opener=None,
         on_heartbeat=None,

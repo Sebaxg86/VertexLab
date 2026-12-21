@@ -51,14 +51,14 @@
     return (lap?.rows||[]).reduce((max,row)=>Math.max(max,Number.isFinite(row.lapTime)?row.lapTime:0),0);
   }
   function fastestLapIds(laps){
-    const complete=laps.filter(lap=>!lap.partial&&lap.rows.length>1).map(lap=>({id:lap.id,time:lapTimeValue(lap)})).filter(lap=>lap.time>0);
+    const complete=laps.filter(lap=>!lap.partial&&!lap.outlap&&!lap.invalid&&lap.rows.length>1).map(lap=>({id:lap.id,time:lapTimeValue(lap)})).filter(lap=>lap.time>0);
     const best=Math.min(...complete.map(lap=>lap.time));
     return complete.filter(lap=>Math.abs(lap.time-best)<.0005).map(lap=>lap.id);
   }
   function lapSummary(laps){
-    const rows=laps.filter(lap=>lap.rows.length).map(lap=>({id:lap.id,number:lap.number,partial:!!lap.partial,outlap:!!lap.outlap,time:lapTimeValue(lap)}));
-    const best=Math.min(...rows.filter(row=>!row.partial&&row.time>0).map(row=>row.time));
-    return rows.map(row=>({...row,best:!row.partial&&row.time>0&&Math.abs(row.time-best)<.0005,delta:!row.partial&&row.time>0&&Number.isFinite(best)?Math.max(0,row.time-best):null}));
+    const rows=laps.filter(lap=>lap.rows.length).map(lap=>({id:lap.id,number:lap.number,partial:!!lap.partial,outlap:!!lap.outlap,invalid:!!lap.invalid,recordEligible:lap.recordEligible!==false&&!lap.partial&&!lap.outlap&&!lap.invalid,invalidReason:lap.invalidReason||null,timingSource:lap.timingSource||null,time:lapTimeValue(lap)}));
+    const best=Math.min(...rows.filter(row=>!row.partial&&!row.outlap&&!row.invalid&&row.time>0).map(row=>row.time));
+    return rows.map(row=>({...row,best:!row.partial&&!row.outlap&&!row.invalid&&row.time>0&&Math.abs(row.time-best)<.0005,delta:!row.partial&&!row.outlap&&!row.invalid&&row.time>0&&Number.isFinite(best)?Math.max(0,row.time-best):null}));
   }
   const timeSeriesCache=new WeakMap();
   function timeSeries(rows){

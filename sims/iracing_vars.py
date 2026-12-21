@@ -221,6 +221,8 @@ _ROW_FLOAT_DECIMALS = {
     'videoTime': 4,
     'raceTime': 4,
     'lapTime': 4,
+    'lapCurrentTimeRaw': 4,
+    'lapLastTimeRaw': 4,
     'lapDistPct': 4,
     'steer': 4,
     'steeringWheelAngle': 4,
@@ -276,7 +278,7 @@ class IracingSampleMapper:
         'LFtempCL', 'LFtempCR', 'RFtempCL', 'RFtempCR', 'LRtempCL', 'LRtempCR', 'RRtempCL', 'RRtempCR',
         'LFtempM', 'RFtempM', 'LRtempM', 'RRtempM',
         'LFtempL', 'LFtempR', 'RFtempL', 'RFtempR', 'LRtempL', 'LRtempR', 'RRtempL', 'RRtempR',
-        'PlayerTrackSurface', 'PlayerCarPosition',
+        'PlayerTrackSurface', 'PlayerCarPosition', 'SessionFlags',
         'PlayerCarMyIncidentCount', 'PlayerCarTeamIncidentCount',
         'IsOnTrack', 'IsOnTrackCar', 'IsReplayPlaying', 'OnPitRoad',
         'IsDiskLoggingEnabled', 'IsDiskLoggingActive',
@@ -528,8 +530,22 @@ class IracingSampleMapper:
         ]
         suspension = [round(s, 5) if s is not None else None for s in shocks]
 
+        raw_lap_completed = self._read(row_bytes, 'LapCompleted')
+        lap_completed = (
+            int(raw_lap_completed)
+            if isinstance(raw_lap_completed, int) and not isinstance(raw_lap_completed, bool)
+            else None
+        )
+        raw_session_flags = self._read(row_bytes, 'SessionFlags')
+        session_flags = (
+            int(raw_session_flags)
+            if isinstance(raw_session_flags, int) and not isinstance(raw_session_flags, bool)
+            else None
+        )
         raw_last_lt = _finite_float(self._read(row_bytes, 'LapLastLapTime'))
         lap_last_time = round(raw_last_lt, 6) if (raw_last_lt is not None and raw_last_lt > 0) else None
+        lap_current_time_raw = round(raw_lap_time, 4) if raw_lap_time is not None else None
+        lap_last_time_raw = round(raw_last_lt, 4) if raw_last_lt is not None else None
 
         raw_pos = self._read(row_bytes, 'PlayerCarPosition')
         race_position = max(0, int(raw_pos)) if isinstance(raw_pos, int) and not isinstance(raw_pos, bool) else 0
@@ -615,4 +631,12 @@ class IracingSampleMapper:
             row['absActive'] = abs_active
         if lap_last_time is not None:
             row['lapLastTime'] = lap_last_time
+        if lap_completed is not None:
+            row['lapCompleted'] = lap_completed
+        if lap_current_time_raw is not None:
+            row['lapCurrentTimeRaw'] = lap_current_time_raw
+        if lap_last_time_raw is not None:
+            row['lapLastTimeRaw'] = lap_last_time_raw
+        if session_flags is not None:
+            row['sessionFlags'] = session_flags
         return row

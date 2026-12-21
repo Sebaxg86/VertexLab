@@ -29,6 +29,62 @@ def decode(data):
                 suspension=[f(68+i*4) for i in range(4)],
                 throttle=data[315]/255*100, brake=data[316]/255*100)
 
+def _is_finite_num(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _same_iracing_context(a, b):
+    for key in ('sessionNum', 'iracingSessionId', 'iracingSubSessionId'):
+        va = a.get(key)
+        vb = b.get(key)
+        if va is not None and vb is not None and va != vb:
+            return False
+    return True
+
+
+def _median_step(rows):
+    dts = []
+    limit = min(len(rows), 21)
+    for i in range(1, limit):
+        dt = rows[i]['t'] - rows[i - 1]['t']
+        if _is_finite_num(dt) and dt > 0:
+            dts.append(float(dt))
+    if not dts:
+        return 1.0 / 60.0
+    dts.sort()
+    mid = dts[len(dts) // 2]
+    return max(1.0 / 60.0, min(1.0, mid))
+
+
+def _infer_track_length_m(laps):
+    for lap in laps:
+        for r in lap['rows']:
+            tl = r.get('trackLengthM')
+            if _is_finite_num(tl) and tl > 0:
+                return float(tl)
+    ratios = []
+    for lap in laps:
+        for r in lap['rows']:
+            pct = r.get('lapDistPct')
+            dist = r.get('lapDist')
+            if _is_finite_num(pct) and _is_finite_num(dist) and pct >= 0.5 and dist > 100.0:
+                ratios.append(float(dist) / float(pct))
+    if ratios:
+        ratios.sort()
+        return ratios[len(ratios) // 2]
+    span_ds = []
+    for lap in laps:
+        lrows = lap['rows']
+        if len(lrows) < 2:
+            continue
+        p0, p1 = lrows[0].get('lapDistPct'), lrows[-1].get('lapDistPct')
+        if _is_finite_num(p0) and _is_finite_num(p1) and p0 <= 0.05 and p1 >= 0.95:
+            d_end = lrows[-1].get('d', 0.0)
+            if _is_finite_num(d_end) and d_end > 100.0:
+                span_ds.append(float(d_end))
+    return max(span_ds) if span_ds else None
+
+
 def analyze(rows):
     laps = []
     is_iracing = bool(rows) and rows[0].get('sim') == 'iracing'
@@ -39,11 +95,15 @@ def analyze(rows):
         step = math.hypot(row['x']-previous['x'], row['z']-previous['z']) if previous else 0
         # Gaps and teleports break the polyline and do not add fictitious distance.
         is_gap = bool(previous and (row.get('breakBefore') or row['t']-previous['t'] > 1 or step > 100))
+        prev_rt = previous.get('raceTime') if previous else None
+        cur_rt = row.get('raceTime')
+        rt_reset = bool(previous and _is_finite_num(prev_rt) and _is_finite_num(cur_rt) and (cur_rt + 1e-3 < prev_rt))
+        ctx_changed = bool(previous and not _same_iracing_context(previous, row))
         new_lap = (
             not laps
             or row['lap'] != prev_lap['number']
             or row['timestamp'] < previous['timestamp']
-            or (is_iracing and is_gap)
+            or (is_iracing and (is_gap or rt_reset or ctx_changed))
         )
         if new_lap:
             laps.append(dict(number=row['lap'], rows=[], partial=True))
@@ -78,11 +138,13 @@ def analyze(rows):
                 dt = n_start['t'] - c_end['t']
                 step = math.hypot(n_start['x'] - c_end['x'], n_start['z'] - c_end['z'])
                 if (
-                    not n_start.get('breakBefore')
+                    _same_iracing_context(c_end, n_start)
+                    and nxt['number'] >= cur['number']
+                    and not n_start.get('breakBefore')
                     and 0 <= dt <= 1.0
                     and step <= 100
-                    and isinstance(c_pct, (int, float)) and not isinstance(c_pct, bool) and c_pct >= 0.90
-                    and isinstance(n_pct, (int, float)) and not isinstance(n_pct, bool) and n_pct <= 0.05
+                    and _is_finite_num(c_pct) and c_pct >= 0.90
+                    and _is_finite_num(n_pct) and n_pct <= 0.05
                 ):
                     rebuilt = []
                     for r in cur['rows'] + nxt['rows']:
@@ -101,35 +163,124 @@ def analyze(rows):
         filtered = [item for item in merged if not is_parked_pit_box(item)]
         laps = filtered if filtered else merged
 
+    # Explicit iRacing rollback detection BEFORE official timing and BEFORE renumbering.
+    if is_iracing and len(laps) > 1:
+        for i in range(1, len(laps)):
+            prev_lap = laps[i - 1]
+            cur_lap = laps[i]
+            if cur_lap['number'] >= prev_lap['number']:
+                continue
+            p_end = prev_lap['rows'][-1]
+            c_start = cur_lap['rows'][0]
+            if not _same_iracing_context(p_end, c_start):
+                continue
+            if c_start.get('breakBefore') or c_start['timestamp'] < p_end['timestamp']:
+                continue
+            dt = c_start['t'] - p_end['t']
+            step = math.hypot(c_start['x'] - p_end['x'], c_start['z'] - p_end['z'])
+            p_rt, c_rt = p_end.get('raceTime'), c_start.get('raceTime')
+            rt_reset = _is_finite_num(p_rt) and _is_finite_num(c_rt) and (c_rt + 1e-3 < p_rt)
+            if not (0.0 <= dt <= 1.0 and step <= 100.0 and not rt_reset):
+                continue
+            p_pct, c_pct = p_end.get('lapDistPct'), c_start.get('lapDistPct')
+            wrapped = _is_finite_num(p_pct) and _is_finite_num(c_pct) and p_pct >= 0.85 and c_pct <= 0.15
+            if not wrapped:
+                for target in (prev_lap, cur_lap):
+                    target['lapRollback'] = True
+                    target['invalid'] = True
+                    target['partial'] = True
+                    target['recordEligible'] = False
+                    target['invalidReason'] = 'lap_rollback'
+
+    track_len_m = _infer_track_length_m(laps) if is_iracing else None
+
+    def is_valid_crossing(index):
+        if index + 1 >= len(laps):
+            return False
+        cur_lap = laps[index]
+        next_lap = laps[index + 1]
+        if cur_lap.get('lapRollback') or next_lap.get('lapRollback'):
+            return False
+        if next_lap['number'] != cur_lap['number'] + 1:
+            return False
+        r_end = cur_lap['rows'][-1]
+        r_next = next_lap['rows'][0]
+        if not _same_iracing_context(r_end, r_next):
+            return False
+        if r_next.get('breakBefore'):
+            return False
+        p_rt, n_rt = r_end.get('raceTime'), r_next.get('raceTime')
+        if _is_finite_num(p_rt) and _is_finite_num(n_rt) and (n_rt + 1e-3 < p_rt):
+            return False
+        dt = r_next['t'] - r_end['t']
+        step = math.hypot(r_next['x'] - r_end['x'], r_next['z'] - r_end['z'])
+        if not (0.0 <= dt <= 1.0 and step <= 100.0):
+            return False
+        p_pct, n_pct = r_end.get('lapDistPct'), r_next.get('lapDistPct')
+        if _is_finite_num(p_pct) and _is_finite_num(n_pct) and not (p_pct >= 0.85 and n_pct <= 0.15):
+            return False
+        return True
+
     def extract_official_time(index):
-        lrows = laps[index]['rows']
+        lap = laps[index]
+        lrows = lap['rows']
+        if is_iracing and lap.get('lapRollback'):
+            return None, False
+        if not is_iracing:
+            for r in reversed(lrows):
+                val = r.get('officialLapTime')
+                if _is_finite_num(val) and val > 0:
+                    return float(val), False
+            return None, False
+
+        crossing = is_valid_crossing(index)
+        r_end = lrows[-1]
+        r_next = laps[index + 1]['rows'][0] if crossing else None
+        measured_dur = (r_next['t'] - lrows[0]['t']) if r_next is not None else (r_end['t'] - lrows[0]['t'])
+        if measured_dur <= 0:
+            measured_dur = max((r.get('lapTime') or 0.0 for r in lrows if _is_finite_num(r.get('lapTime'))), default=0.0)
+        dt_step = _median_step(lrows)
+        tol = max(0.35, min(1.5, 4.0 * max(dt_step, 1.0 / 60.0) + 0.005 * max(measured_dur, 0.0)))
+        identical_tol = max(0.10, 2.5 * dt_step)
+        sdk_invalidated = False
+
         for r in reversed(lrows):
             val = r.get('officialLapTime')
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0:
-                return float(val)
-        if is_iracing and index + 1 < len(laps):
-            r_end = lrows[-1]
-            nxt_rows = laps[index + 1]['rows']
-            r_next = nxt_rows[0]
-            step = math.hypot(r_next['x'] - r_end['x'], r_next['z'] - r_end['z'])
-            if not r_next.get('breakBefore') and 0 <= r_next['t'] - r_end['t'] <= 1.0 and step <= 100:
-                baseline = r_end.get('lapLastTime')
-                dur = max(r_end['t'] - lrows[0]['t'], max((r.get('lapTime') or 0 for r in lrows), default=0))
-                limit_t = r_next['t'] + 2.0
-                for cand in nxt_rows:
-                    if cand['t'] > limit_t:
-                        break
-                    val = cand.get('lapLastTime')
-                    if (
-                        isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0
-                        and (baseline is None or abs(val - baseline) > 1e-5)
-                    ):
-                        if abs(val - dur) <= 5.0:
-                            return float(val)
-                        break
-        return None
+            if _is_finite_num(val) and val > 0:
+                if abs(float(val) - measured_dur) <= tol:
+                    return float(val), False
+                break
 
-    def is_complete(index, official=None):
+        if crossing:
+            nxt_rows = laps[index + 1]['rows']
+            baseline = r_end.get('lapLastTime')
+            base_completed = r_end.get('lapCompleted')
+            limit_t = r_next['t'] + 2.0
+            for cand in nxt_rows:
+                if cand['t'] > limit_t:
+                    break
+                cand_completed = cand.get('lapCompleted')
+                completed_inc = (
+                    isinstance(base_completed, int) and not isinstance(base_completed, bool)
+                    and isinstance(cand_completed, int) and not isinstance(cand_completed, bool)
+                    and cand_completed > base_completed
+                )
+                raw_last = cand.get('lapLastTimeRaw')
+                if _is_finite_num(raw_last) and raw_last < 0.0 and (completed_inc or cand['t'] >= r_next['t'] + 0.4):
+                    sdk_invalidated = True
+                    break
+                val = cand.get('lapLastTime')
+                if not (_is_finite_num(val) and val > 0):
+                    continue
+                if baseline is None or abs(float(val) - float(baseline)) > 1e-5:
+                    if abs(float(val) - measured_dur) <= tol:
+                        return float(val), False
+                    break
+                if (completed_inc or cand['t'] >= r_next['t'] + 0.5) and abs(float(val) - measured_dur) <= identical_tol:
+                    return float(val), False
+        return None, sdk_invalidated
+
+    def is_complete_non_iracing(index):
         lap = laps[index]
         lrows = lap['rows']
         if len(lrows) < 2 or any(r['gap'] for r in lrows) or lap.get('outlap'):
@@ -137,48 +288,22 @@ def analyze(rows):
         first_pct = lrows[0].get('lapDistPct')
         last_pct = lrows[-1].get('lapDistPct')
         first_surface = lrows[0].get('trackSurface')
-        if (isinstance(first_pct, (int, float)) and not isinstance(first_pct, bool) and math.isfinite(first_pct) and first_pct > 0.05) or first_surface in (1, 2):
+        if (_is_finite_num(first_pct) and first_pct > 0.05) or first_surface in (1, 2):
             return False
-        if isinstance(last_pct, (int, float)) and not isinstance(last_pct, bool) and math.isfinite(last_pct) and last_pct < 0.90:
+        if _is_finite_num(last_pct) and last_pct < 0.90:
             return False
-        if (index > 0 or is_iracing) and index < len(laps)-1:
-            if not is_iracing:
-                return True
-            if index == 0:
-                start_clock = lrows[0].get('lapTime')
-                if (not isinstance(start_clock, (int, float)) or isinstance(start_clock, bool)
-                        or not 0 <= start_clock <= 1
-                        or not any(isinstance(r.get('lapTime'), (int, float)) and r['lapTime'] > 0 for r in lrows)):
-                    return False
-            if isinstance(official, (int, float)) and not isinstance(official, bool) and math.isfinite(official) and official > 0:
-                return True
-            next_lap = laps[index + 1]
-            r_end = lrows[-1]
-            n_start = next_lap['rows'][0]
-            dt = n_start['t'] - r_end['t']
-            step = math.hypot(n_start['x'] - r_end['x'], n_start['z'] - r_end['z'])
-            n_pct = n_start.get('lapDistPct')
-            pct_reset_ok = (
-                not (isinstance(n_pct, (int, float)) and not isinstance(n_pct, bool) and math.isfinite(n_pct))
-                or n_pct <= 0.05
-            )
-            return (
-                next_lap['number'] == lap['number'] + 1
-                and not n_start.get('breakBefore')
-                and 0 <= dt <= 1.0
-                and step <= 100
-                and pct_reset_ok
-            )
+        if index > 0 and index < len(laps)-1:
+            return True
         lt0 = lrows[0].get('lapTime')
-        max_lt = max((r.get('lapTime') or 0 for r in lrows if isinstance(r.get('lapTime'), (int, float)) and math.isfinite(r.get('lapTime'))), default=0)
-        if not isinstance(lt0, (int, float)) or not math.isfinite(lt0) or max_lt <= 0:
+        max_lt = max((r.get('lapTime') or 0 for r in lrows if _is_finite_num(r.get('lapTime'))), default=0)
+        if not _is_finite_num(lt0) or max_lt <= 0:
             return False
         if index == 0 and len(laps) > 1:
             return 0 <= lt0 <= 1.0 and laps[1]['number'] != lap['number']
         if index == len(laps)-1:
             if not (0 <= lt0 <= 1.0):
                 return False
-            line_row = lrows[0] if index > 0 else next((r for r in lrows if isinstance(r.get('lapTime'), (int, float)) and r['lapTime'] > 0), lrows[0])
+            line_row = lrows[0] if index > 0 else next((r for r in lrows if _is_finite_num(r.get('lapTime')) and r['lapTime'] > 0), lrows[0])
             close_dist = math.hypot(lrows[-1]['x']-line_row['x'], lrows[-1]['z']-line_row['z'])
             lap_d = lrows[-1]['d']
             prev_ds = [laps[j]['rows'][-1]['d'] for j in range(len(laps)-1) if len(laps[j]['rows']) > 1 and laps[j]['rows'][-1]['d'] > 100]
@@ -187,13 +312,159 @@ def analyze(rows):
                 return close_dist <= 60 and lap_d >= ref_d*.85
             return lap_d >= 200 and max_lt >= 10 and close_dist <= 60
         return False
+
+    def _median_pct_step(lrows):
+        dps = []
+        limit = min(len(lrows), 21)
+        for i in range(1, limit):
+            p0, p1 = lrows[i - 1].get('lapDistPct'), lrows[i].get('lapDistPct')
+            if _is_finite_num(p0) and _is_finite_num(p1):
+                dp = float(p1) - float(p0)
+                if 0.0 < dp < 0.2:
+                    dps.append(dp)
+        if not dps:
+            return 0.0
+        dps.sort()
+        return dps[len(dps) // 2]
+
+    def classify_iracing_lap(index, official, sdk_invalidated):
+        lap = laps[index]
+        lrows = lap['rows']
+        r0, r1 = lrows[0], lrows[-1]
+        dt_step = _median_step(lrows)
+        pct_step = _median_pct_step(lrows)
+        is_rollback = bool(lap.get('lapRollback'))
+        is_outlap = bool(lap.get('outlap') or r0.get('trackSurface') in (1, 2) or r0.get('onPitRoad'))
+        if is_outlap:
+            lap['outlap'] = True
+        pit_road = any(r.get('onPitRoad') or r.get('trackSurface') in (1, 2) for r in lrows[1:])
+        has_gap = len(lrows) < 2 or any(r['gap'] for r in lrows)
+
+        lt0 = r0.get('lapTime')
+        max_lt = max((r.get('lapTime') or 0.0 for r in lrows if _is_finite_num(r.get('lapTime'))), default=0.0)
+        start_speed_ms = max(0.0, float(r0.get('speed') or 0.0)) / 3.6 if _is_finite_num(r0.get('speed')) else 0.0
+        end_speed_ms = max(0.0, float(r1.get('speed') or 0.0)) / 3.6 if _is_finite_num(r1.get('speed')) else 0.0
+        standing_start = (
+            index == 0
+            and start_speed_ms < (10.0 / 3.6)
+            and _is_finite_num(lt0) and 0.0 <= lt0 <= 1.5
+        )
+
+        # Clock integrity check (raw SDK clock + normalized lapTime).
+        clock_mismatch = False
+        raw_lt0 = r0.get('lapCurrentTimeRaw')
+        if _is_finite_num(raw_lt0):
+            if raw_lt0 < 0.0:
+                if not any(
+                    r['t'] <= r0['t'] + 1.0 and _is_finite_num(r.get('lapCurrentTimeRaw')) and r['lapCurrentTimeRaw'] >= 0.0
+                    for r in lrows[1:]
+                ):
+                    clock_mismatch = True
+            elif raw_lt0 > 2.0:
+                if not any(
+                    r['t'] <= r0['t'] + 1.0 and _is_finite_num(r.get('lapCurrentTimeRaw')) and 0.0 <= r['lapCurrentTimeRaw'] <= 2.0
+                    for r in lrows[1:]
+                ):
+                    clock_mismatch = True
+        if _is_finite_num(lt0) and not (0.0 <= lt0 <= max(1.5, 3.0 * dt_step)):
+            clock_mismatch = True
+        if not _is_finite_num(lt0) or max_lt <= 0.0:
+            if official is None and index == len(laps) - 1:
+                clock_mismatch = True
+
+        # Physical start/end coverage check (no blind 5% / 90% loss on long tracks).
+        first_pct = r0.get('lapDistPct')
+        last_pct = r1.get('lapDistPct')
+        start_ok = True
+        if _is_finite_num(first_pct):
+            if standing_start:
+                start_ok = (first_pct <= 0.15 or first_pct >= 0.85)
+            elif track_len_m is not None:
+                max_start_m = max(65.0, min(150.0, start_speed_ms * max(dt_step, 1.0 / 60.0) * 6.0 + 45.0))
+                start_ok = (first_pct * track_len_m <= max_start_m) or (pct_step > 0.0 and first_pct <= pct_step * 1.25 and first_pct <= 0.05)
+            else:
+                start_ok = (first_pct <= 0.025)
+        end_ok = True
+        if _is_finite_num(last_pct):
+            if track_len_m is not None:
+                max_end_m = max(75.0, min(180.0, end_speed_ms * max(dt_step, 1.0 / 60.0) * 6.0 + 55.0))
+                end_ok = ((1.0 - last_pct) * track_len_m <= max_end_m) or (pct_step > 0.0 and (1.0 - last_pct) <= pct_step * 1.25 and last_pct >= 0.95)
+            else:
+                end_ok = (last_pct >= (0.94 if dt_step >= 0.4 else 0.96))
+
+        crossing_ok = False
+        if index < len(laps) - 1:
+            if is_valid_crossing(index):
+                n_start = laps[index + 1]['rows'][0]
+                n_pct = n_start.get('lapDistPct')
+                n_speed_ms = max(0.0, float(n_start.get('speed') or 0.0)) / 3.6 if _is_finite_num(n_start.get('speed')) else 0.0
+                if _is_finite_num(n_pct):
+                    if track_len_m is not None:
+                        n_max_m = max(65.0, min(150.0, n_speed_ms * max(dt_step, 1.0 / 60.0) * 6.0 + 45.0))
+                        crossing_ok = (n_pct * track_len_m <= n_max_m)
+                    else:
+                        crossing_ok = (n_pct <= 0.025)
+                else:
+                    crossing_ok = True
+            if index == 0 and not (_is_finite_num(lt0) and 0.0 <= lt0 <= max(1.5, 3.0 * dt_step) and max_lt > 0.0):
+                crossing_ok = False
+        else:
+            if _is_finite_num(lt0) and 0.0 <= lt0 <= max(1.5, 3.0 * dt_step) and max_lt > 0.0:
+                line_row = r0 if index > 0 else next((r for r in lrows if _is_finite_num(r.get('lapTime')) and r['lapTime'] > 0), r0)
+                close_dist = math.hypot(r1['x'] - line_row['x'], r1['z'] - line_row['z'])
+                lap_d = r1['d']
+                prev_ds = [laps[j]['rows'][-1]['d'] for j in range(len(laps) - 1) if len(laps[j]['rows']) > 1 and laps[j]['rows'][-1]['d'] > 100]
+                ref_d = prev_ds[-1] if prev_ds else 0
+                if ref_d > 0:
+                    crossing_ok = close_dist <= 60 and lap_d >= ref_d * 0.85
+                else:
+                    crossing_ok = lap_d >= 200 and max_lt >= 10 and close_dist <= 60
+
+        invalid = is_rollback or clock_mismatch or sdk_invalidated
+        partial = is_rollback or invalid or is_outlap or pit_road or has_gap or (not start_ok) or (not end_ok) or (not crossing_ok)
+        timing_source = 'official' if official is not None else 'estimated'
+        record_eligible = (not partial) and (not is_outlap) and (not invalid) and (not is_rollback) and (timing_source == 'official')
+
+        reason = None
+        if is_rollback:
+            reason = 'lap_rollback'
+        elif is_outlap:
+            reason = 'outlap'
+        elif pit_road:
+            reason = 'pit_road'
+        elif has_gap:
+            reason = 'gap'
+        elif clock_mismatch:
+            reason = 'clock_mismatch'
+        elif sdk_invalidated:
+            reason = 'sdk_invalidated'
+        elif not start_ok or not end_ok:
+            reason = 'incomplete_coverage'
+        elif not crossing_ok:
+            reason = 'unconfirmed_crossing'
+        elif timing_source != 'official':
+            reason = 'no_official_time'
+
+        lap['lapRollback'] = is_rollback
+        lap['invalid'] = invalid
+        lap['partial'] = partial
+        lap['timingSource'] = timing_source
+        lap['recordEligible'] = record_eligible
+        lap['invalidReason'] = reason
+
     for i, lap in enumerate(laps):
-        official = extract_official_time(i)
+        official, sdk_invalidated = extract_official_time(i)
         if official is not None:
             lap['officialTime'] = official
-        if is_iracing and lap['rows'][0].get('trackSurface') in (1, 2):
-            lap['outlap'] = True
-        lap['partial'] = not is_complete(i, official=official)
+        if is_iracing:
+            classify_iracing_lap(i, official, sdk_invalidated)
+        else:
+            lap['partial'] = not is_complete_non_iracing(i)
+            lap['lapRollback'] = False
+            lap['invalid'] = False
+            lap['timingSource'] = 'official' if official is not None else 'estimated'
+            lap['recordEligible'] = bool((not lap['partial']) and (not lap.get('outlap')))
+            lap['invalidReason'] = 'incomplete' if lap['partial'] else None
     for i, lap in enumerate(laps):
         lap['id'] = i
         if is_iracing:

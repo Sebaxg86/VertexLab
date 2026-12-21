@@ -31,18 +31,34 @@ class BrowserParityTests(unittest.TestCase):
             dict(sim='iracing', t=0.5, timestamp=500, lap=0, lapTime=0.5, lapDistPct=0.999, trackSurface=1, onPitRoad=True, x=15.0, z=0.0, speed=45.0, breakBefore=False),
             dict(sim='iracing', t=1.0, timestamp=1000, lap=1, lapTime=0.0, lapDistPct=0.005, trackSurface=2, onPitRoad=False, x=30.0, z=0.0, speed=80.0, breakBefore=False),
             dict(sim='iracing', t=2.0, timestamp=2000, lap=1, lapTime=1.0, lapDistPct=0.995, trackSurface=3, onPitRoad=False, x=50.0, z=0.0, speed=150.0, breakBefore=False),
-            # Complete flying lap 2 with officialLapTime=175.885 -> partial=False
+            # Complete flying lap 2 with realistic 175.885s duration and officialLapTime=175.885 -> partial=False
             dict(sim='iracing', t=2.5, timestamp=2500, lap=2, lapTime=0.0, lapDistPct=0.005, trackSurface=3, x=0.0, z=0.0, speed=155.0, breakBefore=False),
-            dict(sim='iracing', t=3.5, timestamp=3500, lap=2, lapTime=1.0, lapDistPct=0.50, trackSurface=0, offTrack=True, x=60.0, z=60.0, speed=155.0, breakBefore=False),
-            dict(sim='iracing', t=4.5, timestamp=4500, lap=2, lapTime=2.0, lapDistPct=0.995, trackSurface=3, officialLapTime=175.885, x=2.0, z=1.0, speed=155.0, breakBefore=False),
+            *[
+                dict(
+                    sim='iracing',
+                    t=2.5 + k,
+                    timestamp=2500 + k * 1000,
+                    lap=2,
+                    lapTime=float(k),
+                    lapDistPct=round(min(0.995, 0.005 + (k / 175.0) * 0.99), 4),
+                    trackSurface=0 if k == 88 else 3,
+                    offTrack=(k == 88),
+                    x=float(k % 50),
+                    z=float(k % 40),
+                    speed=155.0,
+                    breakBefore=False,
+                    **({'officialLapTime': 175.885} if k == 175 else {}),
+                )
+                for k in range(1, 176)
+            ],
             # Aborted middle lap (only 3% completed before ESC) -> partial=True
-            dict(sim='iracing', t=5.0, timestamp=5000, lap=3, lapTime=0.0, lapDistPct=0.005, trackSurface=3, x=0.0, z=0.0, speed=155.0, breakBefore=False),
-            dict(sim='iracing', t=6.0, timestamp=6000, lap=3, lapTime=1.0, lapDistPct=0.03, trackSurface=3, x=15.0, z=0.0, speed=10.0, breakBefore=False),
+            dict(sim='iracing', t=178.4, timestamp=178400, lap=3, lapTime=0.0, lapDistPct=0.005, trackSurface=3, x=0.0, z=0.0, speed=155.0, breakBefore=False),
+            dict(sim='iracing', t=179.4, timestamp=179400, lap=3, lapTime=1.0, lapDistPct=0.03, trackSurface=3, x=15.0, z=0.0, speed=10.0, breakBefore=False),
             # Parked pit-box glitch after teleport (d=0, surf=1) -> dropped!
-            dict(sim='iracing', t=6.5, timestamp=6500, lap=3, lapTime=1.5, lapDistPct=0.992, trackSurface=1, onPitRoad=True, x=400.0, z=400.0, speed=0.0, breakBefore=False),
+            dict(sim='iracing', t=179.9, timestamp=179900, lap=3, lapTime=1.5, lapDistPct=0.992, trackSurface=1, onPitRoad=True, x=400.0, z=400.0, speed=0.0, breakBefore=False),
             # Post-ESC resume run (breakBefore=True splits cleanly into separate lap) -> partial=True
-            dict(sim='iracing', t=6.5, timestamp=16500, lap=3, lapTime=0.0, lapDistPct=0.01, trackSurface=2, x=400.0, z=400.0, speed=60.0, breakBefore=True),
-            dict(sim='iracing', t=7.5, timestamp=17500, lap=3, lapTime=1.0, lapDistPct=0.10, trackSurface=3, x=440.0, z=400.0, speed=100.0, breakBefore=False),
+            dict(sim='iracing', t=179.9, timestamp=189900, lap=3, lapTime=0.0, lapDistPct=0.01, trackSurface=2, x=400.0, z=400.0, speed=60.0, breakBefore=True),
+            dict(sim='iracing', t=180.9, timestamp=190900, lap=3, lapTime=1.0, lapDistPct=0.10, trackSurface=3, x=440.0, z=400.0, speed=100.0, breakBefore=False),
         ]
         root = Path(__file__).resolve().parents[1]
         result = subprocess.run(
