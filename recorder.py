@@ -28,7 +28,17 @@ class Recorder:
     PAUSE_AFTER = .6
     END_CONFIRM = 1.5
 
-    def __init__(self, data, obs, ownership_path=None, adapters=None, auto_record_gate=None):
+    def __init__(
+        self,
+        data,
+        obs,
+        ownership_path=None,
+        adapters=None,
+        auto_record_gate=None,
+        require_gate_for_manual=False,
+        reservation_id_provider=None,
+        auth_watchdog=None,
+    ):
         self.data = Path(data)
         self.data.mkdir(exist_ok=True, parents=True)
         self.obs = obs
@@ -37,6 +47,10 @@ class Recorder:
         self.active_adapter = None
         self.on_session_finished = None
         self.auto_record_gate = auto_record_gate
+        self.require_gate_for_manual = bool(require_gate_for_manual)
+        self.reservation_id_provider = reservation_id_provider
+        self.auth_watchdog = auth_watchdog
+        self._pending_obs_stop_sid = None
         self.auto = True
         self.meta = None
         self.file = None
@@ -236,6 +250,9 @@ class Recorder:
             raise ValueError('Ya hay una sesión abierta')
         if self.obs.owned:
             raise ValueError('OBS conserva una grabación pendiente. Reintenta finalizarla antes de grabar otra sesión.')
+        if self.auto_record_gate is not None and (not manual or self.require_gate_for_manual):
+            if not self.auto_record_gate(row):
+                raise ValueError('No hay una sesión de miembro autorizada activa para grabar.')
         self.data.mkdir(exist_ok=True, parents=True)
         name = name.strip() if name else None
         if manual and not name:
@@ -258,6 +275,10 @@ class Recorder:
         meta = dict(id=uuid.uuid4().hex, name='', created=time.time(),
                     offset=0, version=2, automatic=not manual, events=[],
                     syncSegments=[], syncState='none', ended=None, videoPath=None)
+        if callable(self.reservation_id_provider):
+            res_id = self.reservation_id_provider()
+            if res_id:
+                meta['reservationId'] = str(res_id)
         meta.update(adapter.initial_metadata(row))
         meta['name'] = name or adapter.default_session_name(meta)
         handle = (self.data/(meta['id']+'.jsonl')).open('a', encoding='utf-8')
@@ -332,10 +353,39 @@ class Recorder:
         self.persist()
 
     def heartbeat(self, wall):
+        if self.meta and callable(self.auth_watchdog) and not self.auth_watchdog():
+            self.finish('hub-auth-lost')
+            return
         adapter_pause = getattr(self.active_adapter, 'pause_after', None)
         pause_after = self.PAUSE_AFTER if adapter_pause is None else adapter_pause
         if self.meta and self.last is not None and wall-self.last >= pause_after:
             self.pause()
+
+    def complete_recovered_obs_stop(self, video_path=None):
+        """Finalize a pending session whose OBS recording was found already stopped after reconnect."""
+        if self.meta or self.obs.owned:
+            return False
+        self._clear_obs_lease()
+        target_sid = self._pending_obs_stop_sid
+        self._pending_obs_stop_sid = None
+        if not target_sid:
+            return False
+        file = self.data / (target_sid + '.json')
+        if not file.is_file():
+            return False
+        meta = json.loads(file.read_text(encoding='utf-8'))
+        if video_path and not meta.get('videoPath'):
+            meta['videoPath'] = video_path
+            tmp = file.with_suffix('.tmp')
+            tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+            tmp.replace(file)
+        self.revision += 1
+        if self.on_session_finished:
+            try:
+                self.on_session_finished(meta)
+            except Exception:
+                pass
+        return True
 
     def finish(self, reason='manual'):
         if not self.meta:
@@ -344,15 +394,30 @@ class Recorder:
                 path = self.obs_call('stop')
                 if not self.obs.owned:
                     self._clear_obs_lease()
-                if path and self.last_saved:
-                    file = self.data/(self.last_saved+'.json')
-                    meta = json.loads(file.read_text(encoding='utf-8'))
-                    meta['videoPath'] = path
-                    file.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+                    target_sid = self._pending_obs_stop_sid or self.last_saved
+                    self._pending_obs_stop_sid = None
+                    if path and target_sid:
+                        file = self.data/(target_sid+'.json')
+                        if file.is_file():
+                            meta = json.loads(file.read_text(encoding='utf-8'))
+                            meta['videoPath'] = path
+                            tmp = file.with_suffix('.tmp')
+                            tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+                            tmp.replace(file)
+                            self.revision += 1
+                            if self.on_session_finished:
+                                try:
+                                    self.on_session_finished(meta)
+                                except Exception:
+                                    pass
             return
         path = self.obs_call('stop')
-        if not self.obs.owned:
+        still_owned = bool(self.obs.owned)
+        if not still_owned:
             self._clear_obs_lease()
+            self._pending_obs_stop_sid = None
+        else:
+            self._pending_obs_stop_sid = self.meta['id']
         if path:
             self.meta['videoPath'] = path
         self.meta['ended'] = time.time()
@@ -390,7 +455,7 @@ class Recorder:
                     self.revision += 1
             except Exception:
                 pass
-        if self.on_session_finished:
+        if not still_owned and self.on_session_finished:
             try:
                 self.on_session_finished(finished_meta)
             except Exception:

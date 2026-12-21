@@ -18,7 +18,11 @@
       // Skip the short recording tail before OBS confirmed a pause.
       if (value < s.videoStart) return s.tStart;
     }
-    return (meta.syncSegments || []).at(-1)?.tEnd ?? null;
+    const last = (meta.syncSegments || []).at(-1);
+    if (!last) return null;
+    const lastEnd = last.videoStart + last.tEnd - last.tStart;
+    if (value > lastEnd + 0.05) return null;
+    return last.tEnd;
   }
   // Find real coverage, including a negative correction or a video shorter than telemetry.
   function nextPlayable(meta, time, end=Infinity, duration=Infinity) {

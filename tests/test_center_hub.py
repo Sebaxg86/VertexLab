@@ -330,12 +330,13 @@ class CenterHubSyncTests(unittest.TestCase):
                 self.assertIn(f'/api/rigs/ingest/{session_uuid}/media/video', received['uploads'])
                 self.assertTrue((data_dir / 'stint_member_01.mp4').exists())
 
-                # 2. Walk-in session rejected cleanly (no retry loop, video untouched)
+                # 2. Walk-in session rejected cleanly -> quarantined (not dropped), active queue empty
                 received['accept_ingest'] = False
                 meta_walkin = self._write_sample_session(data_dir, 'stint_walkin_02', with_video=False)
                 sync.enqueue_session(meta_walkin)
                 self.assertTrue(sync.process_pending_once())
                 self.assertEqual(sync.state()['queueDepth'], 0)
+                self.assertEqual(sync.state()['quarantinedCount'], 1)
 
                 self.assertGreaterEqual(len(received['user_agents']), 5)
                 for ua in received['user_agents']:
@@ -675,10 +676,10 @@ class CenterMemberGateTests(unittest.TestCase):
                 }
                 runtime.hub_sync.send_heartbeat()
                 task = runtime.pending.get_nowait()
-                self.assertEqual(task, ('finish_recording', 'hub-session-ended'))
+                self.assertEqual(task, ('finish_recording', 'hub-session-ended', sid, 'res-member-1'))
                 # Process the queued task just as Runtime.run() does
                 with runtime.lock:
-                    runtime.recorder.finish(task[1])
+                    runtime._drain_pending_finish()
                 self.assertIsNone(runtime.recorder.meta)
                 self.assertIsNone(runtime._recording_reservation_id)
                 self.assertTrue((data_dir / f'{sid}.json').is_file())
@@ -693,6 +694,7 @@ class CenterMemberGateTests(unittest.TestCase):
                 runtime.hub_sync.send_heartbeat()
                 with runtime.lock:
                     runtime.recorder.feed(self._iracing_row(20.0), wall=20.0)
+                    sid_a = runtime.recorder.meta['id']
                     self.assertEqual(runtime._recording_reservation_id, 'res-member-A')
 
                 state['resp'] = {
@@ -703,7 +705,7 @@ class CenterMemberGateTests(unittest.TestCase):
                 }
                 runtime.hub_sync.send_heartbeat()
                 switch_task = runtime.pending.get_nowait()
-                self.assertEqual(switch_task, ('finish_recording', 'hub-session-ended'))
+                self.assertEqual(switch_task, ('finish_recording', 'hub-session-ended', sid_a, 'res-member-A'))
             finally:
                 runtime.close()
 

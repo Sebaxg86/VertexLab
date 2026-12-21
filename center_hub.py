@@ -34,6 +34,51 @@ def _create_no_window_kwargs():
     return {}
 
 
+def _mp4_moov_before_mdat(path):
+    """Return True if moov precedes mdat, False if mdat precedes moov, or None if not parseable as MP4."""
+    try:
+        size = Path(path).stat().st_size
+        if size < 8:
+            return None
+        moov_off = None
+        mdat_off = None
+        saw_ftyp = False
+        with Path(path).open('rb') as fh:
+            pos = 0
+            while pos + 8 <= size:
+                fh.seek(pos)
+                hdr = fh.read(8)
+                if len(hdr) < 8:
+                    break
+                box_size = int.from_bytes(hdr[:4], 'big')
+                box_type = hdr[4:8]
+                if box_type == b'ftyp':
+                    saw_ftyp = True
+                elif box_type == b'moov' and moov_off is None:
+                    moov_off = pos
+                elif box_type == b'mdat' and mdat_off is None:
+                    mdat_off = pos
+                if box_size == 1:
+                    if pos + 16 > size:
+                        break
+                    ext = fh.read(8)
+                    if len(ext) < 8:
+                        break
+                    box_size = int.from_bytes(ext, 'big')
+                elif box_size == 0:
+                    break
+                if box_size < 8:
+                    break
+                pos += box_size
+        if not saw_ftyp and moov_off is None and mdat_off is None:
+            return None
+        if moov_off is None or mdat_off is None:
+            return None
+        return moov_off < mdat_off
+    except OSError:
+        return None
+
+
 def remux_mp4_faststart(src_path, ffmpeg_bin=None, timeout=180):
     """Move MP4 moov atom to the front (-movflags +faststart) via ffmpeg copy; falls back to src_path."""
     src = Path(src_path)
@@ -41,6 +86,7 @@ def remux_mp4_faststart(src_path, ffmpeg_bin=None, timeout=180):
         return src
     exe = ffmpeg_bin if ffmpeg_bin is not None else shutil.which('ffmpeg')
     if not exe:
+        logging.warning('ffmpeg not found; skipping faststart remux for %s', src)
         return src
 
     tmp_out = src.with_name(f'{src.stem}.faststart.tmp{src.suffix}')
@@ -65,9 +111,16 @@ def remux_mp4_faststart(src_path, ffmpeg_bin=None, timeout=180):
         )
         if proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
             os.replace(tmp_out, src)
+            moov_ok = _mp4_moov_before_mdat(src)
+            if moov_ok is False:
+                logging.warning('MP4 moov atom is still after mdat after faststart remux: %s', src)
             return src
-    except (OSError, subprocess.SubprocessError):
-        pass
+        stderr_txt = (getattr(proc, 'stderr', b'') or b'').decode('utf-8', errors='replace')[:240]
+        logging.warning('ffmpeg faststart remux failed (rc=%s) for %s: %s', proc.returncode, src, stderr_txt)
+    except subprocess.TimeoutExpired:
+        logging.warning('ffmpeg faststart remux timed out after %ss for %s', timeout, src)
+    except (OSError, subprocess.SubprocessError) as err:
+        logging.warning('ffmpeg faststart remux error for %s: %r', src, err)
     finally:
         if tmp_out.exists():
             try:
@@ -143,6 +196,10 @@ class _PermanentHttpError(Exception):
     pass
 
 
+class _AuthHttpError(Exception):
+    pass
+
+
 class _TransientSyncError(Exception):
     pass
 
@@ -154,14 +211,16 @@ class CenterHubSync:
     multipart_part_bytes = 24 * 1024 * 1024
     min_multipart_part_bytes = 5 * 1024 * 1024
     part_max_retries = 3
+    AUTH_WATCHDOG_SECONDS = 15.0
+    MAX_CONSECUTIVE_HB_FAILURES = 3
 
     def __init__(
         self,
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.16',
-        heartbeat_interval=10.0,
+        agent_version='0.3.17',
+        heartbeat_interval=5.0,
         http_opener=None,
         on_heartbeat=None,
     ):
@@ -189,6 +248,8 @@ class CenterHubSync:
         self._active_reservation_id = None
         self._is_member_session = False
         self._member_session_known = False
+        self._last_auth_monotonic = 0.0
+        self._consecutive_hb_failures = 0
         self._last_on_demand_hb = 0.0
         self._queue = self._load_queue()
 
@@ -239,11 +300,28 @@ class CenterHubSync:
         if self._worker_thread and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=1.5)
 
+    def reset_authorization(self):
+        with self._lock:
+            self._is_member_session = False
+            self._active_reservation_id = None
+            self._active_pilot_name = None
+            self._last_auth_monotonic = 0.0
+            self._consecutive_hb_failures = 0
+
+    def _active_queue_count_locked(self):
+        return sum(1 for row in self._queue if row.get('status') in (None, 'pending', 'retrying'))
+
     def allows_auto_recording(self):
         with self._lock:
             if not self.is_configured():
-                return True
-            return bool(self._is_member_session)
+                return False
+            if self._is_member_session is not True or not self._active_reservation_id:
+                return False
+            if self._consecutive_hb_failures >= self.MAX_CONSECUTIVE_HB_FAILURES:
+                return False
+            if self._last_auth_monotonic <= 0.0:
+                return False
+            return (time.monotonic() - self._last_auth_monotonic) <= self.AUTH_WATCHDOG_SECONDS
 
     @property
     def active_reservation_id(self):
@@ -268,13 +346,17 @@ class CenterHubSync:
     def state(self):
         with self._lock:
             hub_url = str(self.config.values.get('hubUrl') or '').strip().rstrip('/')
+            quarantined_count = sum(1 for row in self._queue if row.get('status') == 'quarantined')
+            auth_blocked_count = sum(1 for row in self._queue if row.get('status') == 'auth_blocked')
             return {
                 'enabled': bool(self.config.values.get('hubEnabled')),
                 'configured': self.is_configured(),
                 'tokenSaved': bool(self.config.values.get('hubTokenSecret')),
                 'hubUrl': hub_url,
                 'deleteLocalVideoAfterUpload': bool(self.config.values.get('hubDeleteLocalVideoAfterUpload')),
-                'queueDepth': len(self._queue),
+                'queueDepth': self._active_queue_count_locked(),
+                'quarantinedCount': quarantined_count,
+                'authBlockedCount': auth_blocked_count,
                 'lastHeartbeatAt': self._last_heartbeat_at,
                 'lastSyncAt': self._last_sync_at,
                 'lastError': self._last_error,
@@ -294,6 +376,8 @@ class CenterHubSync:
                 return False
             self._queue.append({
                 'external_session_id': sid,
+                'reservation_id': meta.get('reservationId') or None,
+                'status': 'pending',
                 'attempts': 0,
                 'next_retry_at': 0.0,
                 'queued_at': time.time(),
@@ -301,6 +385,20 @@ class CenterHubSync:
             self._save_queue_locked()
         self._wakeup.set()
         return True
+
+    def unblock_auth_queue(self):
+        changed = False
+        with self._lock:
+            for row in self._queue:
+                if row.get('status') == 'auth_blocked':
+                    row['status'] = 'pending'
+                    row['next_retry_at'] = 0.0
+                    changed = True
+            if changed:
+                self._save_queue_locked()
+        if changed:
+            self._wakeup.set()
+        return changed
 
     def _user_agent(self):
         return f'VertexConnect-Center/{self.agent_version}'
@@ -330,7 +428,9 @@ class CenterHubSync:
             except Exception:
                 pass
             detail = raw_err.decode('utf-8', errors='replace')[:180]
-            if err.code in (400, 401, 403, 404, 413):
+            if err.code in (401, 403):
+                raise _AuthHttpError(f'HTTP {err.code}: {detail}') from err
+            if err.code in (400, 404, 413):
                 raise _PermanentHttpError(f'HTTP {err.code}: {detail}') from err
             raise _TransientSyncError(f'HTTP {err.code}: {detail}') from err
         except (urllib.error.URLError, TimeoutError, OSError) as err:
@@ -361,7 +461,9 @@ class CenterHubSync:
             except Exception:
                 pass
             detail = raw_err.decode('utf-8', errors='replace')[:180]
-            if err.code in (400, 401, 403, 404, 413):
+            if err.code in (401, 403):
+                raise _AuthHttpError(f'HTTP {err.code}: {detail}') from err
+            if err.code in (400, 404, 413):
                 raise _PermanentHttpError(f'HTTP {err.code}: {detail}') from err
             raise _TransientSyncError(f'HTTP {err.code}: {detail}') from err
         except (urllib.error.URLError, TimeoutError, OSError) as err:
@@ -375,8 +477,9 @@ class CenterHubSync:
     def _upload_bytes_chunk(self, url, token, chunk: bytes, content_type='application/octet-stream', timeout=180.0):
         return self._put_body(url, token, chunk, len(chunk), content_type, timeout=timeout)
 
-    def _upload_file_multipart(self, base_media_url, token, file_path: Path, content_type: str, timeout=180.0):
-        start_res = self._request_json('POST', f'{base_media_url}/multipart/start', token, payload={}, timeout=30.0)
+    def _upload_file_multipart(self, base_media_url, token, file_path: Path, content_type: str, timeout=180.0, extra_start_payload=None):
+        start_payload = dict(extra_start_payload) if isinstance(extra_start_payload, dict) else {}
+        start_res = self._request_json('POST', f'{base_media_url}/multipart/start', token, payload=start_payload, timeout=30.0)
         upload_id = str((start_res or {}).get('uploadId') or '').strip()
         if not upload_id:
             raise _TransientSyncError('El Hub no devolvió uploadId para la carga por partes')
@@ -439,11 +542,17 @@ class CenterHubSync:
                 pass
             raise
 
-    def _upload_media(self, base_media_url, token, file_path: Path, content_type: str, timeout=300.0, extra_headers=None):
+    def _upload_media(self, base_media_url, token, file_path: Path, content_type: str, timeout=300.0, extra_headers=None, extra_start_payload=None):
         size = file_path.stat().st_size
-        if size > self.multipart_threshold_bytes or extra_headers:
-            if size > self.multipart_threshold_bytes:
-                return self._upload_file_multipart(base_media_url, token, file_path, content_type, timeout=min(timeout, 180.0))
+        if size > self.multipart_threshold_bytes:
+            return self._upload_file_multipart(
+                base_media_url,
+                token,
+                file_path,
+                content_type,
+                timeout=min(timeout, 180.0),
+                extra_start_payload=extra_start_payload,
+            )
         return self._upload_file_stream(base_media_url, token, file_path, content_type, timeout=timeout, extra_headers=extra_headers)
 
     def send_heartbeat(self):
@@ -457,7 +566,7 @@ class CenterHubSync:
             runtime_status = {}
         connect_info = runtime_status.get('connect') if isinstance(runtime_status.get('connect'), dict) else {}
         with self._lock:
-            queue_depth = len(self._queue)
+            queue_depth = self._active_queue_count_locked()
             last_error = self._sync_error or self._heartbeat_error
 
         payload = {
@@ -471,26 +580,55 @@ class CenterHubSync:
         try:
             res = self._request_json('POST', f'{hub_url}/api/rigs/heartbeat', token, payload=payload, timeout=10.0)
             is_dict = isinstance(res, dict)
-            is_member = bool(res.get('is_member_session')) if is_dict else False
-            res_id = res.get('active_reservation_id') if is_dict else None
-            pilot_name = res.get('active_pilot_name') if is_dict else None
+            if not is_dict:
+                with self._lock:
+                    self._heartbeat_error = 'Respuesta inválida del heartbeat del Hub'
+                    self._active_pilot_name = None
+                    self._active_reservation_id = None
+                    self._is_member_session = False
+                    self._last_auth_monotonic = 0.0
+                    self._consecutive_hb_failures += 1
+                if callable(self._on_heartbeat):
+                    try:
+                        self._on_heartbeat({'is_member_session': False, 'active_reservation_id': None, 'reason': 'hub-auth-lost'})
+                    except Exception as cb_err:
+                        logging.warning('Hub heartbeat callback failed: %r', cb_err)
+                return None
+            res_id = res.get('active_reservation_id')
+            pilot_name = res.get('active_pilot_name')
+            is_member = bool(res.get('is_member_session') is True and res_id)
             with self._lock:
                 self._last_heartbeat_at = datetime.now(timezone.utc).isoformat()
-                if is_dict:
-                    self._active_pilot_name = pilot_name
-                    self._active_reservation_id = res_id
-                    self._is_member_session = is_member
-                    self._member_session_known = True
+                self._active_pilot_name = pilot_name
+                self._active_reservation_id = res_id
+                self._is_member_session = is_member
+                self._member_session_known = True
+                self._last_auth_monotonic = time.monotonic() if is_member else 0.0
+                self._consecutive_hb_failures = 0
                 self._heartbeat_error = None
-            if callable(self._on_heartbeat) and is_dict:
+            if callable(self._on_heartbeat):
                 try:
                     self._on_heartbeat(res)
                 except Exception as cb_err:
                     logging.warning('Hub heartbeat callback failed: %r', cb_err)
             return res
         except Exception as err:
+            should_invalidate = False
             with self._lock:
                 self._heartbeat_error = str(err)[:240]
+                self._consecutive_hb_failures += 1
+                expired = self._last_auth_monotonic > 0.0 and (time.monotonic() - self._last_auth_monotonic) > self.AUTH_WATCHDOG_SECONDS
+                if self._consecutive_hb_failures >= self.MAX_CONSECUTIVE_HB_FAILURES or expired:
+                    should_invalidate = self._is_member_session or bool(self._active_reservation_id)
+                    self._is_member_session = False
+                    self._active_reservation_id = None
+                    self._active_pilot_name = None
+                    self._last_auth_monotonic = 0.0
+            if should_invalidate and callable(self._on_heartbeat):
+                try:
+                    self._on_heartbeat({'is_member_session': False, 'active_reservation_id': None, 'reason': 'hub-auth-lost'})
+                except Exception as cb_err:
+                    logging.warning('Hub heartbeat callback failed: %r', cb_err)
             return None
 
     def sync_one(self, item):
@@ -529,6 +667,7 @@ class CenterHubSync:
                     live_st_range=live_range,
                     stability_seconds=0.2,
                     timeout=4.0,
+                    candidate_paths=meta.get('ibtCandidates'),
                 )
                 if ibt_paths:
                     rec_meta, rec_rows = reconcile_session_with_ibts(meta, rows, ibt_paths)
@@ -564,6 +703,7 @@ class CenterHubSync:
         official_race = meta.get('officialRace') if isinstance(meta.get('officialRace'), dict) else None
         payload = {
             'external_session_id': sid[:120],
+            'reservation_id': item.get('reservation_id') or meta.get('reservationId') or None,
             'driven_at': _iso_utc(created),
             'sim': str(meta.get('sim') or 'iracing')[:40],
             'circuit': str(meta.get('trackName') or meta.get('track') or 'Circuito')[:100],
@@ -586,28 +726,20 @@ class CenterHubSync:
             raise _TransientSyncError('El Hub del centro no devolvió session_id')
 
         with tempfile.TemporaryDirectory() as tmp_dir:
-            # 1. Telemetry JSONL (gzip-compressed when under multipart limit to cut transfer & R2 size ~10x)
+            # 1. Telemetry JSONL (always gzip-compressed, including multipart >32 MiB)
             gz_path = Path(tmp_dir) / f'{sid}.jsonl.gz'
             with jsonl_path.open('rb') as src, gz_path.open('wb') as gz_fh:
                 with gzip.GzipFile(filename='', mode='wb', compresslevel=5, fileobj=gz_fh, mtime=0) as gz_out:
                     shutil.copyfileobj(src, gz_out, length=262144)
-            if gz_path.stat().st_size <= self.multipart_threshold_bytes:
-                self._upload_media(
-                    f'{hub_url}/api/rigs/ingest/{session_id}/media/telemetry',
-                    token,
-                    gz_path,
-                    'application/x-ndjson',
-                    timeout=120.0,
-                    extra_headers={'Content-Encoding': 'gzip'},
-                )
-            else:
-                self._upload_media(
-                    f'{hub_url}/api/rigs/ingest/{session_id}/media/telemetry',
-                    token,
-                    jsonl_path,
-                    'application/x-ndjson',
-                    timeout=120.0,
-                )
+            self._upload_media(
+                f'{hub_url}/api/rigs/ingest/{session_id}/media/telemetry',
+                token,
+                gz_path,
+                'application/x-ndjson',
+                timeout=120.0,
+                extra_headers={'Content-Encoding': 'gzip'},
+                extra_start_payload={'contentEncoding': 'gzip'},
+            )
 
             # 2. Compact portable .vrtx archive (telemetry-only so MP4 isn't duplicated)
             vrtx_path = Path(tmp_dir) / f'{sid}.vrtx'
@@ -653,22 +785,52 @@ class CenterHubSync:
             if not self._queue or not self.is_configured():
                 return False
             now = time.time()
-            idx = next((i for i, item in enumerate(self._queue) if float(item.get('next_retry_at') or 0) <= now), None)
+            idx = next(
+                (
+                    i for i, item in enumerate(self._queue)
+                    if item.get('status') in (None, 'pending', 'retrying')
+                    and float(item.get('next_retry_at') or 0) <= now
+                ),
+                None,
+            )
             if idx is None:
                 return False
             item = dict(self._queue[idx])
 
         sid = item['external_session_id']
         try:
-            self.sync_one(item)
+            res = self.sync_one(item)
+            if isinstance(res, dict) and res.get('status') == 'synced':
+                with self._lock:
+                    self._queue = [row for row in self._queue if row.get('external_session_id') != sid]
+                    self._save_queue_locked()
+                return True
+            reason = (res or {}).get('reason', 'rejected') if isinstance(res, dict) else 'rejected'
             with self._lock:
-                self._queue = [row for row in self._queue if row.get('external_session_id') != sid]
+                for row in self._queue:
+                    if row.get('external_session_id') == sid:
+                        row['status'] = 'quarantined'
+                        row['quarantine_reason'] = reason
+                        row['quarantined_at'] = time.time()
                 self._save_queue_locked()
             return True
+        except _AuthHttpError as err:
+            with self._lock:
+                self._sync_error = str(err)[:240]
+                for row in self._queue:
+                    if row.get('external_session_id') == sid:
+                        row['status'] = 'auth_blocked'
+                        row['last_error'] = str(err)[:240]
+                self._save_queue_locked()
+            return False
         except _PermanentHttpError as err:
             with self._lock:
                 self._sync_error = str(err)[:240]
-                self._queue = [row for row in self._queue if row.get('external_session_id') != sid]
+                for row in self._queue:
+                    if row.get('external_session_id') == sid:
+                        row['status'] = 'quarantined'
+                        row['quarantine_reason'] = str(err)[:240]
+                        row['quarantined_at'] = time.time()
                 self._save_queue_locked()
             return False
         except Exception as err:
@@ -678,6 +840,7 @@ class CenterHubSync:
                 self._sync_error = str(err)[:240]
                 for row in self._queue:
                     if row.get('external_session_id') == sid:
+                        row['status'] = 'retrying'
                         row['attempts'] = attempts
                         row['next_retry_at'] = time.time() + delay
                 self._save_queue_locked()

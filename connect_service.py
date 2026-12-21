@@ -45,10 +45,12 @@ class ConnectRuntime(Runtime):
         self._last_obs_reconnect_at = 0.0
         self._last_obs_launch_at = 0.0
         self._obs_launching_until = 0.0
+        self.edition = current_edition()
         iracing_config = dict(
             telemetryDir=config.values.get('iracingTelemetryDir') or None,
             replayDir=config.values.get('iracingReplayDir') or None,
             reconcileIbt=config.values.get('reconcileIbt', True),
+            deferIbtReconcile=(self.edition == CENTER),
         )
         super().__init__(
             config.values['dataPath'],
@@ -60,7 +62,6 @@ class ConnectRuntime(Runtime):
         self.recorder.auto = False
         self.recorder.mode = 'idle'
         self._sync_obs_scenes()
-        self.edition = current_edition()
         self._recording_reservation_id = None
         if self.edition == CENTER and 'autoLaunchObs' not in getattr(self.config, 'saved_keys', set()):
             self.config.values['autoLaunchObs'] = True
@@ -76,10 +77,24 @@ class ConnectRuntime(Runtime):
                 on_heartbeat=self._on_hub_heartbeat,
             )
             self.recorder.auto_record_gate = self._center_auto_record_gate
+            self.recorder.require_gate_for_manual = True
+            self.recorder.reservation_id_provider = lambda: self.hub_sync.active_reservation_id if self.hub_sync else None
+            self.recorder.auth_watchdog = lambda: bool(self.hub_sync and self.hub_sync.allows_auto_recording())
+
+    def start_iracing(self, backend=None, idle_poll=1.0, active_wait=0.02, disk_logging_gate=None):
+        gate = disk_logging_gate
+        if gate is None and self.edition == CENTER:
+            gate = lambda: bool(self.hub_sync and self.hub_sync.allows_auto_recording())
+        return super().start_iracing(
+            backend=backend,
+            idle_poll=idle_poll,
+            active_wait=active_wait,
+            disk_logging_gate=gate,
+        )
 
     def _center_auto_record_gate(self, _row=None):
         if not self.hub_sync or not self.hub_sync.is_configured():
-            return True
+            return False
         if self.hub_sync.allows_auto_recording():
             self._recording_reservation_id = self.hub_sync.active_reservation_id
             return True
@@ -89,27 +104,35 @@ class ConnectRuntime(Runtime):
     def _on_hub_heartbeat(self, res):
         if not isinstance(res, dict):
             return
-        is_member = bool(res.get('is_member_session'))
         res_id = res.get('active_reservation_id')
+        is_member = bool(res.get('is_member_session') is True and res_id)
+        reason = res.get('reason') or 'hub-session-ended'
         should_finish = False
+        target_sid = None
+        target_res_id = None
         if self.lock.acquire(timeout=0.5):
             try:
                 meta = self.recorder.meta
-                if meta and meta.get('automatic', True):
+                if meta:
+                    target_sid = meta.get('id')
+                    target_res_id = meta.get('reservationId') or self._recording_reservation_id
                     if not is_member:
                         should_finish = True
-                    elif self._recording_reservation_id and res_id and res_id != self._recording_reservation_id:
+                    elif target_res_id and res_id and res_id != target_res_id:
                         should_finish = True
             finally:
                 self.lock.release()
         else:
             meta = self.recorder.meta
-            if meta and meta.get('automatic', True):
-                if not is_member or (self._recording_reservation_id and res_id and res_id != self._recording_reservation_id):
+            if meta:
+                target_sid = meta.get('id')
+                target_res_id = meta.get('reservationId') or self._recording_reservation_id
+                if not is_member or (target_res_id and res_id and res_id != target_res_id):
                     should_finish = True
         if should_finish:
+            self.request_finish(reason, expected_sid=target_sid, expected_reservation_id=target_res_id)
             try:
-                self.pending.put_nowait(('finish_recording', 'hub-session-ended'))
+                self.pending.put_nowait(('finish_recording', reason, target_sid, target_res_id))
             except Exception:
                 pass
 
@@ -124,13 +147,13 @@ class ConnectRuntime(Runtime):
             return
         try:
             tel_dir = self.config.values.get('iracingTelemetryDir') or None
-            results = enable_all_iracing_auto_logs(telemetry_dir=tel_dir)
+            results = enable_all_iracing_auto_logs(telemetry_dir=tel_dir, auto_log=False)
             self._ini_cache = None
             updated_paths = [r.get('path') for r in results if r.get('updated')]
             if updated_paths:
-                logging.info('Enabled irsdkAutoLogDisk=1 in iRacing app.ini for Center rig: %s', updated_paths)
+                logging.info('Configured irsdkAutoLogDisk=0 (gated) in iRacing app.ini for Center rig: %s', updated_paths)
         except Exception as err:
-            logging.warning('Could not auto-enable iRacing disk telemetry: %r', err)
+            logging.warning('Could not configure gated iRacing disk telemetry: %r', err)
 
     def ingest_disconnect(self, sim_id, wall=None):
         super().ingest_disconnect(sim_id, wall)
@@ -231,7 +254,7 @@ class ConnectRuntime(Runtime):
             sig = (str(ini_path), None, None)
         if not force and self._ini_cache and self._ini_cache[0] == sig:
             return dict(self._ini_cache[1])
-        info = inspect_iracing_app_ini(ini_path)
+        info = inspect_iracing_app_ini(ini_path, expected_auto_log=(self.edition != CENTER))
         self._ini_cache = (sig, dict(info))
         return info
 
@@ -339,6 +362,26 @@ class ConnectRuntime(Runtime):
                                 if self.recorder.error and 'OBS ya graba' in self.recorder.error:
                                     self.recorder.error = None
                                     obs.error = None
+                elif (
+                    obs.ws is None
+                    and obs.owned
+                    and not self.config.values.get('telemetryOnly')
+                ):
+                    now = time.monotonic()
+                    if not self._last_obs_reconnect_at or (now - self._last_obs_reconnect_at) >= 3.0:
+                        self._last_obs_reconnect_at = now
+                        reconnect_owned = getattr(obs, 'reconnect_owned', None)
+                        if reconnect_owned:
+                            try:
+                                rec_res = reconnect_owned(self.config.values['obsPort'], self.config.password())
+                                if rec_res.get('active') and self.recorder.meta is None:
+                                    self.recorder.finish('obs-recovered-stop')
+                                elif not rec_res.get('active') and self.recorder.meta is None:
+                                    self.recorder.complete_recovered_obs_stop()
+                                else:
+                                    self.recorder.error = None
+                            except ValueError as err:
+                                self.recorder.error = str(err)
                 elif (
                     obs.ws is None
                     and (self.config.values.get('complete') or self.edition == CENTER)
@@ -522,6 +565,7 @@ class ConnectRuntime(Runtime):
             elif name == 'connect/iracing-ini':
                 info = enable_iracing_auto_log(
                     telemetry_dir=self.config.values.get('iracingTelemetryDir') or None,
+                    auto_log=(self.edition != CENTER),
                 )
                 self._ini_cache = None
                 return {'ok': True, 'iracingIni': info}
@@ -779,8 +823,16 @@ class ConnectRuntime(Runtime):
         )
         if body.get('clearToken') is True:
             self.config.set_hub(token='')
+        self.hub_sync.reset_authorization()
+        if not self.hub_sync.is_configured():
+            with self.lock:
+                meta = self.recorder.meta
+                if meta:
+                    self.request_finish('hub-auth-lost', expected_sid=meta.get('id'), expected_reservation_id=meta.get('reservationId'))
         self.hub_sync.start()
         heartbeat = self.hub_sync.send_heartbeat() if self.hub_sync.is_configured() else None
+        if self.hub_sync.is_configured():
+            self.hub_sync.unblock_auth_queue()
         state = self.hub_sync.state()
         if state['configured'] and heartbeat is None:
             raise ValueError(f"No se pudo contactar al centro: {state.get('lastError') or 'sin respuesta'}")

@@ -1,4 +1,5 @@
 """Pure-Python iRacing .ibt binary telemetry parser and OBS-aligned post-session reconciliation."""
+from bisect import bisect_left
 import math
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ from sims.iracing_vars import (
     parse_header,
     parse_var_headers,
 )
-from sims.iracing_yaml import extract_session_info, parse_iracing_yaml
+from sims.iracing_yaml import extract_official_race_result, extract_session_info, parse_iracing_yaml
 from sims.schema import GeoProjector, SIM_IRACING, is_finite_number
 
 
@@ -270,22 +271,22 @@ def parse_ibt(source, origin=None, include_inactive=False):
     }
 
 
-def _video_time_for(meta, t):
+def _video_time_for(meta, t, prefer_latest=False):
     segments = meta.get('syncSegments') or []
-    best = None
-    for seg in segments:
+    ordered = reversed(segments) if prefer_latest else segments
+    for seg in ordered:
         t_start = seg.get('tStart')
         t_end = seg.get('tEnd')
         v_start = seg.get('videoStart')
         if not (is_finite_number(t_start) and is_finite_number(t_end) and is_finite_number(v_start)):
             continue
-        if t_start - 0.05 <= t <= t_end + 0.05:
-            best = float(v_start) + max(0.0, t - float(t_start))
-    return best
+        if float(t_start) <= t <= float(t_end):
+            return float(v_start) + (t - float(t_start))
+    return None
 
 
 def _extract_live_segments(live_rows):
-    """Group live SHM rows into contiguous pause-free SessionTime segments with their t offsets."""
+    """Group live SHM rows into contiguous pause-free SessionTime segments with monotonic (st, t) anchors."""
     segments = []
     current = []
     for row in live_rows:
@@ -293,10 +294,12 @@ def _extract_live_segments(live_rows):
         t = row.get('t')
         if not (is_finite_number(st) and is_finite_number(t)):
             continue
-        if current and (row.get('breakBefore') or st < current[-1][0] - 0.05 or (st - current[-1][0]) > 1.5):
+        st_f, t_f = float(st), float(t)
+        if current and (row.get('breakBefore') or st_f < current[-1][0] - 0.05 or (st_f - current[-1][0]) > 1.5):
             segments.append(current)
             current = []
-        current.append((float(st), float(t)))
+        if not current or st_f > current[-1][0] + 1e-6:
+            current.append((st_f, t_f))
     if current:
         segments.append(current)
 
@@ -309,8 +312,33 @@ def _extract_live_segments(live_rows):
             'tStart': seg[0][1],
             'tEnd': seg[-1][1],
             'offset': statistics.median(offsets),
+            'anchors': seg,
+            'sts': [pair[0] for pair in seg],
+            'sampleCount': len(seg),
         })
     return compiled
+
+
+def _interpolate_t(seg, st):
+    """Linearly interpolate session timeline `t` between nearest monotonic SHM (raceTime, t) anchors."""
+    sts = seg.get('sts')
+    anchors = seg.get('anchors')
+    if not sts or not anchors:
+        return max(0.0, st + seg['offset'])
+    idx = bisect_left(sts, st)
+    if idx <= 0:
+        a_st, a_t = anchors[0]
+        return max(0.0, a_t + (st - a_st))
+    if idx >= len(anchors):
+        b_st, b_t = anchors[-1]
+        return max(0.0, b_t + (st - b_st))
+    a_st, a_t = anchors[idx - 1]
+    b_st, b_t = anchors[idx]
+    span = b_st - a_st
+    if span <= 1e-9:
+        return max(0.0, a_t)
+    frac = (st - a_st) / span
+    return max(0.0, a_t + (b_t - a_t) * frac)
 
 
 def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=True):
@@ -365,20 +393,22 @@ def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=Tr
             updated['duration'] = rows[-1]['t']
         return updated, rows
 
-    edge_tol = 0.25
+    edge_tol = 0.025
     reconciled = []
     seg_idx = 0
     prev_seg_used = -1
     prev_t = -1.0
     prev_st = -1.0
     last_info = ibts[0].session_info
+    used_ibts = []
+    seg_bounds = {}
 
     for ibt in ibts:
         mapper = IracingSampleMapper(ibt.var_headers)
         buf_len = ibt.header.buf_len
         base = ibt.data_offset
         view = memoryview(ibt._data)
-        last_info = ibt.session_info
+        ibt_used = False
 
         for i in range(ibt.record_count):
             row = mapper.map_sample(view[base + i * buf_len:base + (i + 1) * buf_len], ibt.session_info, projector)
@@ -397,20 +427,47 @@ def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=Tr
             if st < seg['stStart'] - edge_tol:
                 continue
 
-            mapped_t = round(max(0.0, st + seg['offset']), 6)
+            mapped_t = round(_interpolate_t(seg, st), 6)
             if mapped_t < prev_t:
                 mapped_t = prev_t
             break_before = bool(reconciled) and seg_idx != prev_seg_used
             row['t'] = mapped_t
             row['breakBefore'] = break_before
-            row['videoTime'] = _video_time_for(session_meta, mapped_t)
+            row['videoTime'] = _video_time_for(session_meta, mapped_t, prefer_latest=break_before)
             reconciled.append(compact_iracing_row(row) if compact else row)
+            bounds = seg_bounds.get(seg_idx)
+            if bounds is None:
+                seg_bounds[seg_idx] = [st, st, 1]
+            else:
+                if st < bounds[0]:
+                    bounds[0] = st
+                if st > bounds[1]:
+                    bounds[1] = st
+                bounds[2] += 1
             prev_t = mapped_t
             prev_st = st
             prev_seg_used = seg_idx
+            ibt_used = True
+        if ibt_used:
+            used_ibts.append(ibt)
+            last_info = ibt.session_info
 
     if not reconciled:
         # Never discard valid live telemetry if the .ibt files did not overlap this stint.
+        return dict(session_meta), list(live_rows)
+
+    # Verify full coverage of every live segment before replacing SHM telemetry.
+    for idx, seg in enumerate(live_segments):
+        seg_dur = seg['stEnd'] - seg['stStart']
+        if seg['sampleCount'] < 10 and seg_dur < 0.5:
+            continue
+        bounds = seg_bounds.get(idx)
+        if bounds is None:
+            return dict(session_meta), list(live_rows)
+        cov_min, cov_max, _ = bounds
+        if (cov_min - seg['stStart']) > 2.0 or (seg['stEnd'] - cov_max) > 2.0:
+            return dict(session_meta), list(live_rows)
+    if live_rows and len(reconciled) < int(math.floor(len(live_rows) * 0.85)):
         return dict(session_meta), list(live_rows)
 
     _attach_official_lap_times(reconciled)
@@ -436,9 +493,17 @@ def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=Tr
         updated['incidents'] = incidents
     if projector.origin is not None:
         updated['originLatLon'] = projector.origin
+    explicit_session_num = updated.get('iracingSessionNum')
+    if explicit_session_num is not None and used_ibts:
+        try:
+            race_result = extract_official_race_result(used_ibts[-1].yaml_data, session_num=explicit_session_num)
+            if race_result:
+                updated['officialRace'] = race_result
+        except Exception:
+            pass
     updated['telemetrySource'] = 'ibt'
     updated['duration'] = reconciled[-1]['t']
-    paths = [str(ibt.path.resolve()) for ibt in ibts if ibt.path is not None]
+    paths = [str(ibt.path.resolve()) for ibt in used_ibts if ibt.path is not None]
     if paths:
         updated['ibtPath'] = paths[0]
         updated['ibtPaths'] = paths
@@ -470,7 +535,7 @@ def _wait_for_stable_file(path, stability_seconds=0.3, timeout=3.0, poll=0.05):
             last_sig = sig
             stable_since = now
         if now >= deadline:
-            return sig[0] > 0
+            return False
         time.sleep(min(poll, max(0.0, deadline - now)))
 
 
@@ -481,8 +546,23 @@ def find_matching_ibts(
     live_st_range=None,
     stability_seconds=0.0,
     timeout=0.0,
+    candidate_paths=None,
 ):
     """Locate all .ibt files in telemetry_dir (single path or iterable) matching session_meta, chronologically."""
+    candidate_keys = None
+    if candidate_paths is not None:
+        candidate_keys = set()
+        for raw_cand in candidate_paths:
+            if not raw_cand:
+                continue
+            cand = Path(raw_cand)
+            try:
+                candidate_keys.add(os.path.normcase(str(cand.resolve())))
+            except OSError:
+                candidate_keys.add(os.path.normcase(str(cand)))
+        if not candidate_keys:
+            return []
+
     if isinstance(telemetry_dir, (list, tuple, set)):
         raw_dirs = list(telemetry_dir)
     else:
@@ -503,7 +583,7 @@ def find_matching_ibts(
         if key not in seen_dirs:
             seen_dirs.add(key)
             directories.append(d)
-    if not directories:
+    if not directories and not candidate_keys:
         return []
 
     target_sub = session_meta.get('iracingSubSessionId')
@@ -518,24 +598,44 @@ def find_matching_ibts(
     def _scan():
         raw_candidates = []
         seen_files = set()
-        for directory in directories:
-            try:
-                for p in directory.glob('*.ibt'):
-                    try:
-                        rp = p.resolve()
-                        key = os.path.normcase(str(rp))
-                    except OSError:
-                        rp = p
-                        key = os.path.normcase(str(p))
-                    if key in seen_files:
-                        continue
-                    seen_files.add(key)
-                    try:
-                        raw_candidates.append((p.stat().st_mtime, p))
-                    except OSError:
-                        continue
-            except OSError:
-                continue
+        if candidate_keys is not None:
+            for raw_cand in candidate_paths:
+                if not raw_cand:
+                    continue
+                p = Path(raw_cand)
+                if not p.is_file():
+                    continue
+                try:
+                    rp = p.resolve()
+                    key = os.path.normcase(str(rp))
+                except OSError:
+                    key = os.path.normcase(str(p))
+                if key in seen_files:
+                    continue
+                seen_files.add(key)
+                try:
+                    raw_candidates.append((p.stat().st_mtime, p))
+                except OSError:
+                    continue
+        else:
+            for directory in directories:
+                try:
+                    for p in directory.glob('*.ibt'):
+                        try:
+                            rp = p.resolve()
+                            key = os.path.normcase(str(rp))
+                        except OSError:
+                            rp = p
+                            key = os.path.normcase(str(p))
+                        if key in seen_files:
+                            continue
+                        seen_files.add(key)
+                        try:
+                            raw_candidates.append((p.stat().st_mtime, p))
+                        except OSError:
+                            continue
+                except OSError:
+                    continue
 
         raw_candidates.sort(key=lambda item: item[0], reverse=True)
         matched = []
@@ -548,6 +648,8 @@ def find_matching_ibts(
             if started_after is not None and stat.st_mtime < started_after - 5.0:
                 continue
             if created is not None and stat.st_mtime < float(created) - 60.0:
+                continue
+            if ended is not None and candidate_keys is None and stat.st_mtime > float(ended) + 120.0:
                 continue
             if stability_seconds > 0 and timeout > 0:
                 wait_limit = min(3.0, max(0.2, deadline - time.monotonic()))
@@ -562,11 +664,19 @@ def find_matching_ibts(
             if parsed is None:
                 continue
             _, disk, info = parsed
-            if ended is not None and disk.session_start_date > 0 and disk.session_start_date > float(ended) + 86400.0:
+            cand_sub = info.get('iracingSubSessionId')
+            cand_sid = info.get('iracingSessionId')
+            has_exact_session_ids = bool(target_sub and cand_sub == target_sub and target_sid and cand_sid == target_sid)
+            max_date_skew = 86400.0 if (has_exact_session_ids and (ended is None or stat.st_mtime <= float(ended) + 120.0)) else 120.0
+            if ended is not None and disk.session_start_date > 0 and disk.session_start_date > float(ended) + max_date_skew:
                 continue
-            if target_sub and info.get('iracingSubSessionId') and info['iracingSubSessionId'] != target_sub:
+            if target_sub and cand_sub != target_sub:
                 continue
-            if target_sid and info.get('iracingSessionId') and info['iracingSessionId'] != target_sid:
+            if cand_sub and target_sub is not None and cand_sub != target_sub:
+                continue
+            if target_sid and cand_sid != target_sid:
+                continue
+            if cand_sid and target_sid is not None and cand_sid != target_sid:
                 continue
             if target_track is not None and info.get('trackId') is not None and info['trackId'] != target_track:
                 continue

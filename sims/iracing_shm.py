@@ -285,6 +285,7 @@ class IracingShmReader:
                 self._projector.reset()
                 if self._mapper is not None:
                     self._mapper.reset_dead_reckoning()
+                self._last_tick = -1
             self._last_session_key = session_key
 
         best_idx = max(range(len(header.var_bufs)), key=lambda idx: header.var_bufs[idx].tick_count)
@@ -330,6 +331,7 @@ class IracingShmSource:
         active_wait=0.02,
         auto_start_disk_telemetry=True,
         telem_broadcaster=None,
+        disk_logging_gate=None,
     ):
         self.on_row = on_row
         self.on_disconnect = on_disconnect
@@ -339,14 +341,28 @@ class IracingShmSource:
         self.active_wait = max(0.002, float(active_wait))
         self.auto_start_disk_telemetry = bool(auto_start_disk_telemetry)
         self._telem_broadcaster = telem_broadcaster or broadcast_telem_command
+        self.disk_logging_gate = disk_logging_gate
         self._last_disk_cmd_monotonic = None
+        self._last_stop_cmd_monotonic = None
         self._stop = threading.Event()
         self._thread = None
         self.error = None
 
-    def flush_disk_telemetry(self):
-        """Ask iRacing to close/flush the current .ibt file and roll to a new one."""
+    def stop_disk_telemetry(self):
+        """Ask iRacing to stop writing the current .ibt file."""
         if not self.reader.connected:
+            return False
+        sent = bool(self._telem_broadcaster(IRSDK_TELEM_CMD_STOP))
+        self._last_stop_cmd_monotonic = time.monotonic()
+        logging.info('IRSDK disk telemetry stop broadcast (sent=%s)', sent)
+        return sent
+
+    def flush_disk_telemetry(self):
+        """Ask iRacing to close/flush the current .ibt file and roll to a new one if authorized."""
+        if not self.reader.connected:
+            return False
+        if self.disk_logging_gate is not None and not self.disk_logging_gate():
+            self.stop_disk_telemetry()
             return False
         sent = bool(self._telem_broadcaster(IRSDK_TELEM_CMD_RESTART))
         logging.info('IRSDK disk telemetry restart/flush broadcast (sent=%s)', sent)
@@ -373,10 +389,16 @@ class IracingShmSource:
 
             if event == 'row' and row is not None:
                 self.error = None
-                if self.auto_start_disk_telemetry:
-                    disk_enabled = row.get('isDiskLoggingEnabled')
-                    disk_active = row.get('isDiskLoggingActive')
-                    if (disk_enabled is False) or (bool(row.get('active')) and disk_active is False):
+                gate_allowed = True if self.disk_logging_gate is None else bool(self.disk_logging_gate())
+                disk_enabled = row.get('isDiskLoggingEnabled')
+                disk_active = row.get('isDiskLoggingActive')
+                if self.auto_start_disk_telemetry and gate_allowed:
+                    want_start = (
+                        (bool(row.get('active')) and (disk_enabled is False or disk_active is False))
+                        if self.disk_logging_gate is not None
+                        else ((disk_enabled is False) or (bool(row.get('active')) and disk_active is False))
+                    )
+                    if want_start:
                         now = time.monotonic()
                         if self._last_disk_cmd_monotonic is None or (now - self._last_disk_cmd_monotonic) >= 3.0:
                             sent = bool(self._telem_broadcaster(IRSDK_TELEM_CMD_START))
@@ -387,10 +409,21 @@ class IracingShmSource:
                                 disk_active,
                                 sent,
                             )
+                elif not gate_allowed and disk_active is True:
+                    now = time.monotonic()
+                    if self._last_stop_cmd_monotonic is None or (now - self._last_stop_cmd_monotonic) >= 2.0:
+                        sent = bool(self._telem_broadcaster(IRSDK_TELEM_CMD_STOP))
+                        self._last_stop_cmd_monotonic = now
+                        logging.info(
+                            'IRSDK disk telemetry stop broadcast (unauthorized/guest, active=%s, sent=%s)',
+                            disk_active,
+                            sent,
+                        )
                 self.on_row(row, time.monotonic())
                 self.reader.backend.wait_data(self.active_wait)
             elif event == 'disconnected':
                 self._last_disk_cmd_monotonic = None
+                self._last_stop_cmd_monotonic = None
                 if self.on_disconnect:
                     self.on_disconnect(time.monotonic())
                 self._stop.wait(self.idle_poll)

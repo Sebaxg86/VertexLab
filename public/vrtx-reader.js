@@ -1,6 +1,6 @@
 /* Shared browser/Node ZIP reader. Videos remain lazy slices of the user's File. */
 (function(root){
-  const MAX_TELEMETRY=128*1024**2,MAX_PACKAGE=256*1024**3;
+  const MAX_TELEMETRY=512*1024**2,MAX_PACKAGE=256*1024**3;
   async function readBytes(file,start,end){
     for(let attempt=0;attempt<3;attempt++){
       try{
@@ -36,11 +36,11 @@
         const entry=byName.get(name),expected=manifest.files[name];
         if(name===manifest.video&&entry.compressionMethod!==0)throw Error('Reexporta esta sesión desde VertexLab: el video debe estar almacenado sin compresión ZIP');
         const limit=name==='view.json'?65536:name==='session.json'?4*1024**2:name==='telemetry.jsonl'?MAX_TELEMETRY:MAX_PACKAGE;
-        if(entry.encrypted||!Number.isSafeInteger(entry.uncompressedSize)||entry.uncompressedSize>limit)throw Error(name==='telemetry.jsonl'?'Esta sesión supera el límite de telemetría del visor web (128 MiB). Ábrela en VertexLab de escritorio.':'Archivo cifrado o demasiado grande');
+        if(entry.encrypted||!Number.isSafeInteger(entry.uncompressedSize)||entry.uncompressedSize>limit)throw Error(name==='telemetry.jsonl'?'Esta sesión supera el límite de telemetría del visor web (512 MiB). Ábrela en VertexLab de escritorio.':'Archivo cifrado o demasiado grande');
         if(expected?.size!==entry.uncompressedSize||!/^[a-f0-9]{64}$/.test(expected?.sha256))throw Error('Manifiesto de integridad inválido');
         const digest=await hash.createSHA256(),decoder=new TextDecoder('utf-8',{fatal:true});
         let written=0,buffer='';const builder=name==='telemetry.jsonl'?new core.LapBuilder():null;
-        function append(line){if(builder.count>=250000)throw Error('La sesión supera 250.000 muestras; ábrela en VertexLab de escritorio.');builder.push(JSON.parse(line));}
+        function append(line){if(builder.count>=600000)throw Error('La sesión supera 600.000 muestras; ábrela en VertexLab de escritorio.');builder.push(JSON.parse(line));}
         function lines(final=false){let end;while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);if(line.length>2*1024**2)throw Error('Muestra demasiado grande');if(line.trim())append(line);}if(buffer.length>2*1024**2)throw Error('Muestra demasiado grande');if(final&&buffer.trim()){append(buffer);buffer='';}}
         await entry.getData(new WritableStream({write(chunk){
           written+=chunk.length;if(written>expected.size)throw Error('Tamaño de archivo incorrecto');digest.update(chunk);processed+=chunk.length;

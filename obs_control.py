@@ -327,6 +327,83 @@ class OBS:
             )
             raise ValueError(self.error) from e
 
+    def reconnect_owned(self, port=None, password=''):
+        """Reconnect WebSocket to recover a recording owned by VertexLab without dropping self.owned."""
+        if not self.owned:
+            self.connect(port if port is not None else self.port, password)
+            return dict(active=bool((self.last_record_status or {}).get('outputActive')), owned=False)
+        if self.ws:
+            try:
+                self.ws.close()
+            except Exception:
+                pass
+            self.ws = None
+        target_port = int(self.port if port is None else port)
+        if not 1 <= target_port <= 65535:
+            raise ValueError('Puerto OBS inválido')
+        candidate_password = password if password else self.password
+        used_password = candidate_password
+        try:
+            try:
+                connected_host = self._connect_once(target_port, candidate_password)
+            except Exception as first_exc:
+                stage = getattr(first_exc, '_obs_stage', 'connect')
+                auth_required = getattr(first_exc, '_obs_auth_required', False)
+                trimmed = candidate_password.strip()
+                if stage == 'identify' and auth_required and trimmed != candidate_password:
+                    if self.ws:
+                        try:
+                            self.ws.close()
+                        except Exception:
+                            pass
+                        self.ws = None
+                    connected_host = self._connect_once(target_port, trimmed)
+                    used_password = trimmed
+                elif stage == 'identify' and auth_required and not trimmed:
+                    _, local_pwd, _ = read_obs_websocket_config()
+                    if local_pwd:
+                        if self.ws:
+                            try:
+                                self.ws.close()
+                            except Exception:
+                                pass
+                            self.ws = None
+                        connected_host = self._connect_once(target_port, local_pwd)
+                        used_password = local_pwd
+                    else:
+                        raise
+                else:
+                    raise
+            self.port = target_port
+            self.host = connected_host
+            self.password = used_password
+            self.enabled = True
+            self.error = None
+            status = self.last_record_status or {}
+            active = bool(status.get('outputActive'))
+            if active:
+                # Preserve ownership of our recording; do not flag it as external.
+                self.external_recording = False
+                self.external_paused = False
+            else:
+                self.owned = False
+                self.external_recording = False
+                self.external_paused = False
+            return dict(active=active, paused=bool(status.get('outputPaused')), owned=self.owned)
+        except Exception as e:
+            stage = getattr(e, '_obs_stage', 'connect')
+            auth_required = getattr(e, '_obs_auth_required', False)
+            if self.ws:
+                try:
+                    self.ws.close()
+                except Exception:
+                    pass
+                self.ws = None
+            self.error = self._format_connect_error(
+                target_port, stage, auth_required, candidate_password, e, tried_hosts=self._last_tried_hosts
+            )
+            raise ValueError(self.error) from e
+
     def disconnect(self):
         if self.ws:
             try:
@@ -964,16 +1041,21 @@ class OBS:
             anchor = self.wait_state(True, False, 'OBS no confirmó el inicio de la grabación', timeout=10.0)
             return self.settled_anchor(anchor)
         except Exception:
-            self.owned = False
             try:
                 status = self.request('GetRecordStatus')
                 self._update_record_state(status)
-                if status.get('outputActive'):
+                if not status.get('outputActive'):
+                    self.owned = False
+                    self.external_recording = False
+                    self.external_paused = False
+                else:
                     self.request('StopRecord')
                     self.wait_state(False, message='OBS no confirmó la finalización', timeout=5.0)
+                    self.owned = False
                     self.external_recording = False
                     self.external_paused = False
             except Exception:
+                # Keep self.owned=True when status/stop cannot be confirmed so recovery retries StopRecord.
                 pass
             raise
 

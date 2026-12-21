@@ -42,6 +42,8 @@ class IracingAdapter:
         replay_stability_seconds=0.25,
         replay_wait_timeout=1.5,
         flush_disk_telemetry=None,
+        stop_disk_telemetry=None,
+        defer_ibt_reconcile=False,
     ):
         self._custom_telemetry_dir = bool(telemetry_dir)
         self.telemetry_dir = Path(telemetry_dir) if telemetry_dir else default_iracing_telemetry_dir()
@@ -52,7 +54,10 @@ class IracingAdapter:
         self.replay_stability_seconds = replay_stability_seconds
         self.replay_wait_timeout = replay_wait_timeout
         self.flush_disk_telemetry = flush_disk_telemetry
+        self.stop_disk_telemetry = stop_disk_telemetry
+        self.defer_ibt_reconcile = bool(defer_ibt_reconcile)
         self._replay_snapshots = {}
+        self._ibt_snapshots = {}
 
     def is_in_event(self, row, manual=False):
         if manual:
@@ -161,12 +166,62 @@ class IracingAdapter:
     def compact_row(self, row):
         return compact_iracing_row(row)
 
+    def _ibt_search_dirs(self):
+        return (
+            [self.telemetry_dir]
+            if self._custom_telemetry_dir
+            else candidate_iracing_telemetry_dirs(self.telemetry_dir)
+        )
+
+    def _snapshot_ibts(self):
+        snap = {}
+        for directory in self._ibt_search_dirs():
+            if not directory.is_dir():
+                continue
+            try:
+                for p in directory.glob('*.ibt'):
+                    try:
+                        rp = p.resolve()
+                        st = rp.stat()
+                        snap[os.path.normcase(str(rp))] = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+        return snap
+
+    def _collect_new_ibts(self, baseline, created=None):
+        candidates = []
+        seen = set()
+        for directory in self._ibt_search_dirs():
+            if not directory.is_dir():
+                continue
+            try:
+                for p in directory.glob('*.ibt'):
+                    try:
+                        rp = p.resolve()
+                        st = rp.stat()
+                    except OSError:
+                        continue
+                    key = os.path.normcase(str(rp))
+                    if key in seen:
+                        continue
+                    prev = baseline.get(key) if isinstance(baseline, dict) else None
+                    if prev is None or prev != (st.st_mtime_ns, st.st_size):
+                        if created is None or st.st_mtime >= float(created) - 5.0:
+                            seen.add(key)
+                            candidates.append(str(rp))
+            except OSError:
+                continue
+        return sorted(candidates)
+
     def on_session_begin(self, meta):
         sid = meta.get('id')
         if not sid:
             return
         watcher = IracingReplayWatcher(self.replay_dir)
         self._replay_snapshots[sid] = watcher.snapshot()
+        self._ibt_snapshots[sid] = self._snapshot_ibts()
 
     def on_session_finished(self, data_dir, meta):
         """Post-finish hook: reconcile lossless .ibt files (if present) and attach new .rpy replays."""
@@ -178,23 +233,43 @@ class IracingAdapter:
         jsonl_path = data_dir / f'{sid}.jsonl'
         updated = dict(meta)
         changed = False
+        ibt_baseline = self._ibt_snapshots.pop(sid, None)
+        events = updated.get('events') or []
+        last_reason = events[-1].get('reason') if events and isinstance(events[-1], dict) else None
+
+        # 0. Issue STOP when unauthorized/disconnected, or gated flush/restart otherwise.
+        if last_reason in ('hub-session-ended', 'hub-auth-lost', 'iracing-disconnected'):
+            if callable(self.stop_disk_telemetry):
+                try:
+                    self.stop_disk_telemetry()
+                except Exception:
+                    pass
+        elif self.reconcile_ibt and callable(self.flush_disk_telemetry):
+            try:
+                self.flush_disk_telemetry()
+            except Exception:
+                pass
+
+        # Record .ibt files created/modified during this session so delayed retries never grab another pilot's file.
+        if ibt_baseline is not None and self.telemetry_dir:
+            cand_paths = self._collect_new_ibts(ibt_baseline, created=updated.get('created'))
+            if cand_paths:
+                updated['ibtCandidates'] = cand_paths
+                changed = True
+
+        # Defer heavy .ibt/replay waits in Center mode so phase transitions never stall StartRecord.
+        if self.defer_ibt_reconcile:
+            self._replay_snapshots.pop(sid, None)
+            if changed and meta_path.is_file():
+                tmp_meta = meta_path.with_suffix('.tmp')
+                tmp_meta.write_text(json.dumps(updated, ensure_ascii=False), encoding='utf-8')
+                os.replace(tmp_meta, meta_path)
+            return updated
 
         # 1. Reconcile against 1..N lossless .ibt files if available (silently fall back to SHM if absent).
         if self.reconcile_ibt and self.telemetry_dir and jsonl_path.is_file():
             try:
-                events = updated.get('events') or []
-                last_reason = events[-1].get('reason') if events and isinstance(events[-1], dict) else None
-                if last_reason != 'iracing-disconnected' and callable(self.flush_disk_telemetry):
-                    try:
-                        self.flush_disk_telemetry()
-                    except Exception:
-                        pass
-
-                search_dirs = (
-                    [self.telemetry_dir]
-                    if self._custom_telemetry_dir
-                    else candidate_iracing_telemetry_dirs(self.telemetry_dir)
-                )
+                search_dirs = self._ibt_search_dirs()
                 live_rows = [
                     json.loads(line)
                     for line in jsonl_path.read_text(encoding='utf-8').splitlines()
@@ -209,6 +284,7 @@ class IracingAdapter:
                     live_st_range=live_range,
                     stability_seconds=self.ibt_stability_seconds,
                     timeout=self.ibt_wait_timeout,
+                    candidate_paths=updated.get('ibtCandidates'),
                 )
                 if ibt_paths:
                     logging.info('Reconciling iRacing session %s with %d .ibt file(s) from %s', sid, len(ibt_paths), [str(d) for d in search_dirs])
@@ -228,17 +304,6 @@ class IracingAdapter:
                             len(reconciled_rows),
                             bool(updated.get('originLatLon')),
                         )
-                    try:
-                        ibt_yaml = IbtFile(ibt_paths[-1]).yaml_data
-                        race_result = extract_official_race_result(
-                            ibt_yaml,
-                            session_num=updated.get('sessionNum'),
-                        )
-                        if race_result:
-                            updated['officialRace'] = race_result
-                            changed = True
-                    except Exception:
-                        pass
                 else:
                     logging.warning('No matching .ibt file found for iRacing session %s in %s', sid, [str(d) for d in search_dirs])
             except Exception as exc:

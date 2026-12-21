@@ -288,6 +288,7 @@ class IracingSampleMapper:
         self._lap_start_st = None
         self._dr_x = 0.0
         self._dr_z = 0.0
+        self._dr_has_pos = False
         self._dr_last_st = None
         self._dr_last_lap = None
         self._dr_last_dist = None
@@ -299,6 +300,7 @@ class IracingSampleMapper:
     def reset_dead_reckoning(self):
         self._dr_x = 0.0
         self._dr_z = 0.0
+        self._dr_has_pos = False
         self._dr_last_st = None
         self._dr_last_lap = None
         self._dr_last_dist = None
@@ -379,7 +381,16 @@ class IracingSampleMapper:
         alt = _finite_float(self._read(row_bytes, 'Alt'), 0.0)
         if is_valid_lat_lon(lat, lon):
             x, z = projector.project(lat, lon)
-            self._dr_last_st = None
+            self._dr_x, self._dr_z = x, z
+            self._dr_has_pos = True
+            if active:
+                self._dr_last_st = session_time
+                self._dr_last_lap = lap
+                self._dr_last_dist = lap_dist
+            else:
+                self._dr_last_st = None
+                self._dr_last_lap = None
+                self._dr_last_dist = None
         else:
             lat, lon = None, None
             yaw = _finite_float(self._read(row_bytes, 'Yaw'))
@@ -403,10 +414,14 @@ class IracingSampleMapper:
                     self._dr_last_st = session_time
                     self._dr_last_lap = lap
                     self._dr_last_dist = lap_dist
+                    self._dr_has_pos = True
                 else:
                     self._dr_last_st = None
                     self._dr_last_lap = None
                     self._dr_last_dist = None
+                x, z = round(self._dr_x, 3), round(self._dr_z, 3)
+            elif self._dr_has_pos:
+                # Hold last known GPS/dead-reckoned position on brief dropout instead of teleporting to (0, 0).
                 x, z = round(self._dr_x, 3), round(self._dr_z, 3)
             else:
                 x, z = 0.0, 0.0

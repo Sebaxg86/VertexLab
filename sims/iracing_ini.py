@@ -41,7 +41,7 @@ def _parse_bool_flag(value):
     return None
 
 
-def inspect_iracing_app_ini(path=None, telemetry_dir=None):
+def inspect_iracing_app_ini(path=None, telemetry_dir=None, expected_auto_log=True):
     """Inspect [Misc] irsdk* flags in iRacing app.ini without modifying the file."""
     ini_path = Path(path).expanduser() if path else default_iracing_app_ini(telemetry_dir=telemetry_dir)
     info = dict(
@@ -80,21 +80,28 @@ def inspect_iracing_app_ini(path=None, telemetry_dir=None):
         elif key == 'irsdkenablemem':
             info['enableMem'] = val
 
+    target_auto = True if expected_auto_log else False
+    auto_ok = (info['autoLogDisk'] is True) if target_auto else (info['autoLogDisk'] is False)
     info['ready'] = bool(
         info['exists']
-        and info['autoLogDisk'] is True
+        and auto_ok
         and info['enableDisk'] is not False
         and info['enableMem'] is not False
     )
     return info
 
 
-def enable_iracing_auto_log(path=None, telemetry_dir=None):
-    """Safely set irsdkAutoLogDisk=1 (and ensure disk/mem telemetry enabled) under [Misc].
+def enable_iracing_auto_log(path=None, telemetry_dir=None, auto_log=True):
+    """Safely configure [Misc] irsdk* flags in iRacing app.ini.
 
+    When auto_log=True (personal edition), sets irsdkAutoLogDisk=1.
+    When auto_log=False (Center edition), sets irsdkAutoLogDisk=0 so guests never generate
+    unsolicited .ibt files, while keeping irsdkEnableDisk=1 and irsdkEnableMem=1 enabled.
     Preserves every other section, key, blank line, inline comment, line ending, and encoding.
     Creates a one-time `.vertexlab.bak` copy before the first edit.
     """
+    target_auto = bool(auto_log)
+    target_auto_val = '1' if target_auto else '0'
     ini_path = Path(path).expanduser() if path else default_iracing_app_ini(telemetry_dir=telemetry_dir)
     if not ini_path.is_file():
         raise ValueError(
@@ -110,6 +117,8 @@ def enable_iracing_auto_log(path=None, telemetry_dir=None):
     misc_start = None
     misc_end = None
     found_auto = False
+    found_disk = False
+    found_mem = False
     changed = False
 
     out = []
@@ -131,10 +140,16 @@ def enable_iracing_auto_log(path=None, telemetry_dir=None):
                 low = key.lower()
                 if low == 'irsdkautologdisk':
                     found_auto = True
-                    if _parse_bool_flag(val) is not True:
+                    if _parse_bool_flag(val) is not target_auto:
+                        line = f'{lead}{key}{sep}{target_auto_val}{tail}'
+                        changed = True
+                elif low == 'irsdkenabledisk':
+                    found_disk = True
+                    if _parse_bool_flag(val) is False:
                         line = f'{lead}{key}{sep}1{tail}'
                         changed = True
-                elif low in ('irsdkenabledisk', 'irsdkenablemem'):
+                elif low == 'irsdkenablemem':
+                    found_mem = True
                     if _parse_bool_flag(val) is False:
                         line = f'{lead}{key}{sep}1{tail}'
                         changed = True
@@ -143,19 +158,28 @@ def enable_iracing_auto_log(path=None, telemetry_dir=None):
     if section == 'misc' and misc_end is None:
         misc_end = len(out)
 
+    missing_lines = []
     if not found_auto:
+        missing_lines.append(f'irsdkAutoLogDisk={target_auto_val}')
+    if not target_auto and not found_disk:
+        missing_lines.append('irsdkEnableDisk=1')
+    if not target_auto and not found_mem:
+        missing_lines.append('irsdkEnableMem=1')
+
+    if missing_lines:
         changed = True
         if misc_start is not None:
             insert_at = misc_end if misc_end is not None else len(out)
             # Keep any trailing blank lines after [Misc] intact.
             while insert_at > misc_start + 1 and not out[insert_at - 1].strip():
                 insert_at -= 1
-            out.insert(insert_at, 'irsdkAutoLogDisk=1')
+            for offset, extra in enumerate(missing_lines):
+                out.insert(insert_at + offset, extra)
         else:
             if out and out[-1].strip():
                 out.append('')
             out.append('[Misc]')
-            out.append('irsdkAutoLogDisk=1')
+            out.extend(missing_lines)
 
     if changed:
         backup = ini_path.with_name(ini_path.name + '.vertexlab.bak')
@@ -177,13 +201,14 @@ def enable_iracing_auto_log(path=None, telemetry_dir=None):
                 pass
             ini_path.write_bytes(encoded)
 
-    result = inspect_iracing_app_ini(ini_path)
+    result = inspect_iracing_app_ini(ini_path, expected_auto_log=target_auto)
     result['updated'] = changed
     return result
 
 
-def enable_all_iracing_auto_logs(telemetry_dir=None):
-    """Enable irsdkAutoLogDisk=1 in every discovered Documents/iRacing/app.ini file."""
+def enable_all_iracing_auto_logs(telemetry_dir=None, auto_log=True):
+    """Configure irsdkAutoLogDisk (and disk/mem flags) in every discovered Documents/iRacing/app.ini file."""
+    target_auto = bool(auto_log)
     candidates = [default_iracing_app_ini(telemetry_dir=telemetry_dir)]
     if telemetry_dir:
         candidates.append(Path(telemetry_dir).expanduser().parent / 'app.ini')
@@ -201,9 +226,9 @@ def enable_all_iracing_auto_logs(telemetry_dir=None):
         if key in seen or not p.is_file():
             continue
         seen.add(key)
-        info = inspect_iracing_app_ini(p)
+        info = inspect_iracing_app_ini(p, expected_auto_log=target_auto)
         if info.get('exists') and not info.get('ready'):
-            results.append(enable_iracing_auto_log(p))
+            results.append(enable_iracing_auto_log(p, auto_log=target_auto))
         elif info.get('exists'):
             info['updated'] = False
             results.append(info)

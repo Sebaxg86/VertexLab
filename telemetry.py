@@ -129,7 +129,7 @@ def analyze(rows):
                         break
         return None
 
-    def is_complete(index):
+    def is_complete(index, official=None):
         lap = laps[index]
         lrows = lap['rows']
         if len(lrows) < 2 or any(r['gap'] for r in lrows) or lap.get('outlap'):
@@ -142,7 +142,27 @@ def analyze(rows):
         if isinstance(last_pct, (int, float)) and not isinstance(last_pct, bool) and math.isfinite(last_pct) and last_pct < 0.90:
             return False
         if 0 < index < len(laps)-1:
-            return True
+            if not is_iracing:
+                return True
+            if isinstance(official, (int, float)) and not isinstance(official, bool) and math.isfinite(official) and official > 0:
+                return True
+            next_lap = laps[index + 1]
+            r_end = lrows[-1]
+            n_start = next_lap['rows'][0]
+            dt = n_start['t'] - r_end['t']
+            step = math.hypot(n_start['x'] - r_end['x'], n_start['z'] - r_end['z'])
+            n_pct = n_start.get('lapDistPct')
+            pct_reset_ok = (
+                not (isinstance(n_pct, (int, float)) and not isinstance(n_pct, bool) and math.isfinite(n_pct))
+                or n_pct <= 0.05
+            )
+            return (
+                next_lap['number'] == lap['number'] + 1
+                and not n_start.get('breakBefore')
+                and 0 <= dt <= 1.0
+                and step <= 100
+                and pct_reset_ok
+            )
         lt0 = lrows[0].get('lapTime')
         max_lt = max((r.get('lapTime') or 0 for r in lrows if isinstance(r.get('lapTime'), (int, float)) and math.isfinite(r.get('lapTime'))), default=0)
         if not isinstance(lt0, (int, float)) or not math.isfinite(lt0) or max_lt <= 0:
@@ -167,7 +187,7 @@ def analyze(rows):
             lap['officialTime'] = official
         if is_iracing and lap['rows'][0].get('trackSurface') in (1, 2):
             lap['outlap'] = True
-        lap['partial'] = not is_complete(i)
+        lap['partial'] = not is_complete(i, official=official)
     for i, lap in enumerate(laps):
         lap['id'] = i
         if is_iracing:

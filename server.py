@@ -92,6 +92,8 @@ class Runtime:
                 replay_dir=ir_cfg.get('replayDir') or None,
                 reconcile_ibt=ir_cfg.get('reconcileIbt', True),
                 flush_disk_telemetry=lambda: self.iracing_source.flush_disk_telemetry() if self.iracing_source else False,
+                stop_disk_telemetry=lambda: self.iracing_source.stop_disk_telemetry() if self.iracing_source else False,
+                defer_ibt_reconcile=bool(ir_cfg.get('deferIbtReconcile', False)),
             ),
         }
         self.recorder = Recorder(self.data, obs or OBS(), ownership_path=ownership_path, adapters=self.adapters)
@@ -108,6 +110,8 @@ class Runtime:
         self.last_driving_packet = None
         self.game_presence = GamePresence()
         self.pending = queue.Queue(maxsize=20000)
+        self._pending_finish_lock = threading.Lock()
+        self._pending_finish = None
         self.closed = threading.Event()
         self.worker = threading.Thread(target=self.run, daemon=True)
         self.worker.start()
@@ -127,7 +131,7 @@ class Runtime:
         if sid:
             self.preview_cache.pop(sid, None)
 
-    def start_iracing(self, backend=None, idle_poll=1.0, active_wait=0.02):
+    def start_iracing(self, backend=None, idle_poll=1.0, active_wait=0.02, disk_logging_gate=None):
         if self.iracing_source is not None and self.iracing_source.status()['running']:
             return self.iracing_source
         auto_disk = bool(self.adapters[SIM_IRACING].reconcile_ibt) if SIM_IRACING in self.adapters else True
@@ -139,6 +143,7 @@ class Runtime:
             idle_poll=idle_poll,
             active_wait=active_wait,
             auto_start_disk_telemetry=auto_disk,
+            disk_logging_gate=disk_logging_gate,
         )
         self.iracing_source = source
         self.source_manager.register(source)
@@ -755,18 +760,47 @@ class Runtime:
             raise ValueError('Operación desconocida')
         return {'ok':True}
 
+    def request_finish(self, reason='hub-session-ended', expected_sid=None, expected_reservation_id=None):
+        """Queue an out-of-band stop request that cannot be dropped when the packet queue is full."""
+        with self._pending_finish_lock:
+            self._pending_finish = (reason, expected_sid, expected_reservation_id)
+
+    def _apply_finish_request(self, reason, expected_sid=None, expected_reservation_id=None):
+        meta = self.recorder.meta
+        if not meta:
+            return
+        if expected_sid is not None and meta.get('id') != expected_sid:
+            return
+        if expected_reservation_id is not None and meta.get('reservationId') != expected_reservation_id:
+            return
+        if meta.get('automatic', True) or reason in ('hub-session-ended', 'hub-auth-lost'):
+            self.recorder.finish(reason)
+
+    def _drain_pending_finish(self):
+        with self._pending_finish_lock:
+            req = self._pending_finish
+            self._pending_finish = None
+        if req is not None:
+            reason, expected_sid, expected_res_id = req
+            try:
+                self._apply_finish_request(reason, expected_sid, expected_res_id)
+            except Exception as e:
+                self.recorder.error = 'Error de registro: '+str(e)
+
     def run(self):
         while not self.closed.is_set():
             try:
                 task = self.pending.get(timeout=.1)
             except queue.Empty:
                 with self.lock:
+                    self._drain_pending_finish()
                     try:
                         self.recorder.heartbeat(time.monotonic())
                     except Exception as e:
                         self.recorder.error = 'Error de registro: '+str(e)
                 continue
             with self.lock:
+                self._drain_pending_finish()
                 if task[0] == 'packet':
                     try:
                         self.recorder.heartbeat(task[2])
@@ -780,8 +814,10 @@ class Runtime:
                         self.recorder.error = 'Error de registro: '+str(e)
                 elif task[0] == 'finish_recording':
                     try:
-                        if self.recorder.meta and self.recorder.meta.get('automatic', True):
-                            self.recorder.finish(task[1])
+                        reason = task[1]
+                        exp_sid = task[2] if len(task) > 2 else None
+                        exp_res = task[3] if len(task) > 3 else None
+                        self._apply_finish_request(reason, exp_sid, exp_res)
                     except Exception as e:
                         self.recorder.error = 'Error de registro: '+str(e)
                 else:

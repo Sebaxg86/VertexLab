@@ -71,13 +71,20 @@
         }
         return null;
       };
-      const isComplete=index=>{
+      const isComplete=(index,official=null)=>{
         const lap=this.laps[index],lrows=lap.rows;
         if(lrows.length<2||lrows.some(row=>row.gap)||lap.outlap)return false;
         const firstPct=lrows[0].lapDistPct,lastPct=lrows.at(-1).lapDistPct,firstSurface=lrows[0].trackSurface;
         if((Number.isFinite(firstPct)&&firstPct>0.05)||firstSurface===1||firstSurface===2)return false;
         if(Number.isFinite(lastPct)&&lastPct<0.90)return false;
-        if(index>0&&index<this.laps.length-1)return true;
+        if(index>0&&index<this.laps.length-1){
+          if(!this.isIracing)return true;
+          if(Number.isFinite(official)&&official>0)return true;
+          const nextLap=this.laps[index+1],rEnd=lrows.at(-1),nStart=nextLap.rows[0];
+          const dt=nStart.t-rEnd.t,step=Math.hypot(nStart.x-rEnd.x,nStart.z-rEnd.z);
+          const pctResetOk=!Number.isFinite(nStart.lapDistPct)||nStart.lapDistPct<=0.05;
+          return nextLap.number===lap.number+1&&!nStart.breakBefore&&dt>=0&&dt<=1&&step<=100&&pctResetOk;
+        }
         const lt0=lrows[0].lapTime;
         let maxLt=0;
         for(const r of lrows)if(Number.isFinite(r.lapTime)&&r.lapTime>maxLt)maxLt=r.lapTime;
@@ -99,7 +106,7 @@
         const official=extractOfficial(i);
         if(official!==null)lap.officialTime=official;
         if(this.isIracing&&(lap.rows[0].trackSurface===1||lap.rows[0].trackSurface===2))lap.outlap=true;
-        lap.partial=!isComplete(i);
+        lap.partial=!isComplete(i,official);
       });
       this.laps.forEach((lap,i)=>{
         lap.id=i;

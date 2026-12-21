@@ -386,11 +386,31 @@ class ObsSetupTests(unittest.TestCase):
             active=False,
         )
         obs = self._connect(fake)
-        with patch.object(obs, 'wait_state', side_effect=ValueError('OBS no confirmó el inicio de la grabación')):
+        real_wait = obs.wait_state
+
+        def fail_start_only(active, *args, **kwargs):
+            if active:
+                raise ValueError('OBS no confirmó el inicio de la grabación')
+            return real_wait(active, *args, **kwargs)
+
+        with patch.object(obs, 'wait_state', side_effect=fail_start_only):
             with self.assertRaises(ValueError):
                 obs.start()
         self.assertFalse(obs.owned)
         self.assertFalse(fake.active)
+
+        # P0-04: if StopRecord confirmation also fails, keep owned=True for recovery
+        fake2 = MockObsV5Socket(
+            profile_params={('Output', 'Mode'): 'Simple', ('SimpleOutput', 'RecFormat2'): 'hybrid_mp4'},
+            scenes=['Escena'],
+            current_scene='Escena',
+            active=False,
+        )
+        obs2 = self._connect(fake2)
+        with patch.object(obs2, 'wait_state', side_effect=ValueError('OBS timeout')):
+            with self.assertRaises(ValueError):
+                obs2.start()
+        self.assertTrue(obs2.owned)
 
     def test_obs_connect_falls_back_to_local_obs_websocket_password(self):
         obs = OBS()
