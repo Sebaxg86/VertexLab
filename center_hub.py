@@ -178,6 +178,9 @@ def _clean_vertex_meta(meta):
         'shiftLights', 'sectors', 'originLatLon', 'events',
     )
     cleaned = {k: meta[k] for k in keep if k in meta and meta[k] is not None}
+    if meta.get('capturePausedAt') and meta.get('ended'):
+        # Only the terminal pause is retained. A resume clears it in Recorder.
+        cleaned['ended'] = min(meta['ended'], meta['capturePausedAt'])
     segments = meta.get('syncSegments')
     if isinstance(segments, list) and segments:
         compact_segs = []
@@ -219,7 +222,7 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.17',
+        agent_version='0.3.18',
         heartbeat_interval=5.0,
         http_opener=None,
         on_heartbeat=None,
@@ -251,6 +254,9 @@ class CenterHubSync:
         self._last_auth_monotonic = 0.0
         self._consecutive_hb_failures = 0
         self._last_on_demand_hb = 0.0
+        self._heartbeat_sequence = 0
+        self._authorization_generation = 0
+        self._authorized_config = None
         self._queue = self._load_queue()
 
     def _load_queue(self):
@@ -300,28 +306,40 @@ class CenterHubSync:
         if self._worker_thread and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=1.5)
 
+    def _config_identity(self):
+        # Compare the saved token envelope without invoking Windows DPAPI per sample.
+        return tuple(self.config.values.get(k) for k in ('hubEnabled', 'hubUrl', 'hubTokenSecret'))
+
+    def _revoke_locked(self):
+        self._authorization_generation += 1
+        self._authorized_config = None
+        self._is_member_session = False
+        self._active_reservation_id = None
+        self._active_pilot_name = None
+        self._last_auth_monotonic = 0.0
+
     def reset_authorization(self):
         with self._lock:
-            self._is_member_session = False
-            self._active_reservation_id = None
-            self._active_pilot_name = None
-            self._last_auth_monotonic = 0.0
+            self._heartbeat_sequence += 1
+            self._revoke_locked()
             self._consecutive_hb_failures = 0
 
     def _active_queue_count_locked(self):
         return sum(1 for row in self._queue if row.get('status') in (None, 'pending', 'retrying'))
 
-    def allows_auto_recording(self):
+    def capture_authorization(self):
+        """Immutable identity for one uninterrupted member authorization (including reconnects)."""
         with self._lock:
-            if not self.is_configured():
-                return False
-            if self._is_member_session is not True or not self._active_reservation_id:
-                return False
-            if self._consecutive_hb_failures >= self.MAX_CONSECUTIVE_HB_FAILURES:
-                return False
-            if self._last_auth_monotonic <= 0.0:
-                return False
-            return (time.monotonic() - self._last_auth_monotonic) <= self.AUTH_WATCHDOG_SECONDS
+            if (self._is_member_session is not True or not self._active_reservation_id
+                    or self._consecutive_hb_failures >= self.MAX_CONSECUTIVE_HB_FAILURES
+                    or self._last_auth_monotonic <= 0.0
+                    or time.monotonic() - self._last_auth_monotonic > self.AUTH_WATCHDOG_SECONDS
+                    or self._authorized_config != self._config_identity()):
+                return None
+            return self._active_reservation_id, self._authorization_generation
+
+    def allows_auto_recording(self):
+        return self.capture_authorization() is not None
 
     @property
     def active_reservation_id(self):
@@ -330,10 +348,10 @@ class CenterHubSync:
 
     def trigger_refresh_if_needed(self, min_interval=3.0):
         with self._lock:
-            if not self.is_configured() or self._is_member_session:
-                return False
             now = time.monotonic()
             if self._last_on_demand_hb and (now - self._last_on_demand_hb) < float(min_interval):
+                return False
+            if self.capture_authorization() or not self.is_configured():
                 return False
             self._last_on_demand_hb = now
         self._hb_wakeup.set()
@@ -362,7 +380,7 @@ class CenterHubSync:
                 'lastError': self._last_error,
                 'activePilotName': self._active_pilot_name,
                 'activeReservationId': self._active_reservation_id,
-                'isMemberSession': self._is_member_session,
+                'isMemberSession': self.allows_auto_recording(),
             }
 
     def enqueue_session(self, meta):
@@ -416,6 +434,8 @@ class CenterHubSync:
         try:
             with self.http_opener(req, timeout=timeout) as resp:
                 status = getattr(resp, 'status', 200)
+                if status in (401, 403):
+                    raise _AuthHttpError(f'HTTP {status}')
                 raw = resp.read()
                 data = json.loads(raw.decode('utf-8')) if raw else {}
                 if 200 <= status < 300:
@@ -556,9 +576,13 @@ class CenterHubSync:
         return self._upload_file_stream(base_media_url, token, file_path, content_type, timeout=timeout, extra_headers=extra_headers)
 
     def send_heartbeat(self):
-        if not self.is_configured():
-            return None
-        hub_url, token = self._credentials()
+        with self._lock:
+            if not self.is_configured():
+                return None
+            self._heartbeat_sequence += 1
+            sequence = self._heartbeat_sequence
+            config_id = self._config_identity()
+            hub_url, token = self._credentials()
         runtime_status = {}
         try:
             runtime_status = self.status_provider() or {}
@@ -577,59 +601,54 @@ class CenterHubSync:
             'queue_depth': queue_depth,
             'last_error': last_error[:240] if last_error else None,
         }
+        started = time.monotonic()
+        error = None
         try:
             res = self._request_json('POST', f'{hub_url}/api/rigs/heartbeat', token, payload=payload, timeout=10.0)
-            is_dict = isinstance(res, dict)
-            if not is_dict:
-                with self._lock:
-                    self._heartbeat_error = 'Respuesta inválida del heartbeat del Hub'
-                    self._active_pilot_name = None
-                    self._active_reservation_id = None
-                    self._is_member_session = False
-                    self._last_auth_monotonic = 0.0
-                    self._consecutive_hb_failures += 1
-                if callable(self._on_heartbeat):
-                    try:
-                        self._on_heartbeat({'is_member_session': False, 'active_reservation_id': None, 'reason': 'hub-auth-lost'})
-                    except Exception as cb_err:
-                        logging.warning('Hub heartbeat callback failed: %r', cb_err)
+            if not isinstance(res, dict) or res.get('ok') is False:
+                raise _AuthHttpError('Respuesta inválida del heartbeat del Hub')
+        except Exception as err:
+            error = err
+            res = None
+
+        notification = None
+        with self._lock:
+            # A reconfiguration or a newer request supersedes both successes and failures.
+            if sequence != self._heartbeat_sequence or config_id != self._config_identity():
                 return None
-            res_id = res.get('active_reservation_id')
-            pilot_name = res.get('active_pilot_name')
-            is_member = bool(res.get('is_member_session') is True and res_id)
-            with self._lock:
+            if time.monotonic() - started > self.AUTH_WATCHDOG_SECONDS:
+                error = _AuthHttpError('Respuesta de autorización caducada')
+                res = None
+            if error is not None:
+                self._heartbeat_error = str(error)[:240]
+                self._consecutive_hb_failures += 1
+                if isinstance(error, _AuthHttpError) or not self.capture_authorization():
+                    if self._is_member_session or self._active_reservation_id:
+                        notification = {'is_member_session': False, 'active_reservation_id': None, 'reason': 'hub-auth-lost'}
+                    self._revoke_locked()
+            else:
+                res_id = res.get('active_reservation_id')
+                is_member = bool(res.get('is_member_session') is True and isinstance(res_id, str) and res_id.strip())
+                if not is_member or self.capture_authorization() != (res_id, self._authorization_generation):
+                    self._authorization_generation += 1
+                self._authorized_config = config_id if is_member else None
                 self._last_heartbeat_at = datetime.now(timezone.utc).isoformat()
-                self._active_pilot_name = pilot_name
+                self._active_pilot_name = res.get('active_pilot_name')
                 self._active_reservation_id = res_id
                 self._is_member_session = is_member
                 self._member_session_known = True
-                self._last_auth_monotonic = time.monotonic() if is_member else 0.0
+                self._last_auth_monotonic = started if is_member else 0.0
                 self._consecutive_hb_failures = 0
                 self._heartbeat_error = None
-            if callable(self._on_heartbeat):
-                try:
-                    self._on_heartbeat(res)
-                except Exception as cb_err:
-                    logging.warning('Hub heartbeat callback failed: %r', cb_err)
-            return res
-        except Exception as err:
-            should_invalidate = False
-            with self._lock:
-                self._heartbeat_error = str(err)[:240]
-                self._consecutive_hb_failures += 1
-                expired = self._last_auth_monotonic > 0.0 and (time.monotonic() - self._last_auth_monotonic) > self.AUTH_WATCHDOG_SECONDS
-                if self._consecutive_hb_failures >= self.MAX_CONSECUTIVE_HB_FAILURES or expired:
-                    should_invalidate = self._is_member_session or bool(self._active_reservation_id)
-                    self._is_member_session = False
-                    self._active_reservation_id = None
-                    self._active_pilot_name = None
-                    self._last_auth_monotonic = 0.0
-            if should_invalidate and callable(self._on_heartbeat):
-                try:
-                    self._on_heartbeat({'is_member_session': False, 'active_reservation_id': None, 'reason': 'hub-auth-lost'})
-                except Exception as cb_err:
-                    logging.warning('Hub heartbeat callback failed: %r', cb_err)
-            return None
+                notification = res
+
+        # Runtime takes its own lock. Never hold the Hub lock across this call.
+        if notification is not None and callable(self._on_heartbeat):
+            try:
+                self._on_heartbeat(notification)
+            except Exception as cb_err:
+                logging.warning('Hub heartbeat callback failed: %r', cb_err)
+        return res
 
     def sync_one(self, item):
         if not self.is_configured():
@@ -642,47 +661,52 @@ class CenterHubSync:
             raise _PermanentHttpError(f'Faltan archivos locales de la sesión {sid}')
 
         meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        if not meta.get('reservationId'):
+            raise _PermanentHttpError('reservation_required')
+        if item.get('reservation_id') and item['reservation_id'] != meta['reservationId']:
+            raise _PermanentHttpError('reservation_mismatch')
         rows = [
             json.loads(line)
             for line in jsonl_path.read_text(encoding='utf-8').splitlines()
             if line.strip()
         ]
+        if meta.get('sim') == 'iracing' and not rows:
+            raise _PermanentHttpError(f'La sesión {sid} no tiene muestras de telemetría')
         if (
             meta.get('sim') == 'iracing'
             and meta.get('telemetrySource') != 'ibt'
-            and bool(self.config.values.get('reconcileIbt', True))
+            and not meta.get('ibtScanComplete')
         ):
+            ibt_paths = []
+            rec_meta = rec_rows = None
             try:
-                from sims.iracing_ibt import find_matching_ibts, reconcile_session_with_ibts
+                from sims.iracing_ibt import find_center_ibts, reconcile_session_with_ibts
                 from sims.iracing_replay import candidate_iracing_telemetry_dirs
 
                 tel_dir = self.config.values.get('iracingTelemetryDir') or None
                 search_dirs = [Path(tel_dir)] if tel_dir else candidate_iracing_telemetry_dirs()
                 live_sts = [r['raceTime'] for r in rows if isinstance(r.get('raceTime'), (int, float))]
                 live_range = (min(live_sts), max(live_sts)) if live_sts else None
-                ibt_paths = find_matching_ibts(
-                    search_dirs,
-                    meta,
-                    started_after=meta.get('created'),
-                    live_st_range=live_range,
-                    stability_seconds=0.2,
-                    timeout=4.0,
-                    candidate_paths=meta.get('ibtCandidates'),
-                )
+                if self.config.values.get('reconcileIbt', True):
+                    ibt_paths = find_center_ibts(search_dirs, meta, live_range, self.capture_authorization)
                 if ibt_paths:
                     rec_meta, rec_rows = reconcile_session_with_ibts(meta, rows, ibt_paths)
-                    if rec_meta.get('telemetrySource') == 'ibt' and rec_rows:
-                        tmp_jsonl = jsonl_path.with_suffix('.jsonl.tmp')
-                        with tmp_jsonl.open('w', encoding='utf-8') as out:
-                            for row in rec_rows:
-                                out.write(json.dumps(row, ensure_ascii=False) + '\n')
-                        os.replace(tmp_jsonl, jsonl_path)
-                        _atomic_write_json(meta_path, rec_meta)
-                        meta = rec_meta
-                        rows = rec_rows
-                        logging.info('Pre-upload .ibt reconciliation upgraded session %s (%d rows)', sid, len(rows))
             except Exception as err:
                 logging.warning('Pre-upload .ibt reconciliation skipped for %s: %r', sid, err)
+            if rec_meta and rec_meta.get('telemetrySource') == 'ibt' and rec_rows:
+                tmp_jsonl = jsonl_path.with_suffix('.jsonl.tmp')
+                with tmp_jsonl.open('w', encoding='utf-8') as out:
+                    for row in rec_rows:
+                        out.write(json.dumps(row, ensure_ascii=False) + '\n')
+                os.replace(tmp_jsonl, jsonl_path)
+                meta, rows = rec_meta, rec_rows
+                logging.info('Pre-upload .ibt reconciliation upgraded session %s (%d rows)', sid, len(rows))
+            # Freeze SHM too. A failed video upload must never switch telemetry on retry.
+            meta['ibtCandidates'] = [str(p) for p in ibt_paths]
+            meta.pop('ibtDiscoverUntil', None)
+            meta.pop('ibtCandidateIds', None)
+            meta['ibtScanComplete'] = True
+            _atomic_write_json(meta_path, meta)
         laps = _extract_laps(rows)
 
         preview_path = None
@@ -721,6 +745,8 @@ class CenterHubSync:
         if not isinstance(ingest_res, dict) or not ingest_res.get('accepted'):
             return {'status': 'skipped', 'reason': (ingest_res or {}).get('reason', 'no_active_member_session')}
 
+        if ingest_res.get('reservation_id') and ingest_res['reservation_id'] != meta['reservationId']:
+            raise _PermanentHttpError('reservation_mismatch')
         session_id = ingest_res.get('session_id')
         if not session_id:
             raise _TransientSyncError('El Hub del centro no devolvió session_id')
@@ -757,7 +783,9 @@ class CenterHubSync:
         # 3. MP4 video (remux moov atom to front first, then upload directly or in multipart chunks)
         video_candidate = meta.get('videoPath')
         video_path = Path(video_candidate) if video_candidate else (self.data_dir / f'{sid}.mp4')
-        if video_path.is_file() and video_path.suffix.lower() == '.mp4':
+        # A delayed OBS stop can include the next driver. This also forbids
+        # remuxing/uploading a same-name backup when videoPath was cleared.
+        if not meta.get('videoQuarantined') and video_path.is_file() and video_path.suffix.lower() == '.mp4':
             faststart_path = remux_mp4_faststart(video_path)
             self._upload_media(
                 f'{hub_url}/api/rigs/ingest/{session_id}/media/video',

@@ -243,7 +243,7 @@ class ObsSetupTests(unittest.TestCase):
             rec.finish('manual')
             self.assertFalse(obs.owned)
 
-    def test_center_streaming_preset_flags_1080p60_and_applies_720p30_preserving_canvas(self):
+    def test_center_streaming_preset_applies_720p30_preserving_canvas_and_simple_nvenc(self):
         fake = MockObsV5Socket(
             profile_params={
                 ('Output', 'Mode'): 'Simple',
@@ -269,7 +269,9 @@ class ObsSetupTests(unittest.TestCase):
         self.assertTrue(by_id_before['video']['fixable'])
         self.assertTrue(before['canQuickFixOutput'])
 
-        after = obs.apply_recommended_output(target_720p30=True)
+        with patch('obs_control.write_obs_center_bitrate_preset', return_value={}), \
+             patch('win_autostart.has_nvidia_nvenc', return_value=False):
+            after = obs.apply_recommended_output(target_720p30=True)
         by_id_after = {c['id']: c for c in after['checks']}
         self.assertEqual(by_id_after['video']['status'], 'ok')
         self.assertFalse(by_id_after['video']['fixable'])
@@ -280,6 +282,14 @@ class ObsSetupTests(unittest.TestCase):
         self.assertEqual(after['video']['fps'], 30)
         self.assertEqual(fake.profile_params[('Output', 'Mode')], 'Advanced')
         self.assertEqual(fake.profile_params[('AdvOut', 'RecFormat2')], 'hybrid_mp4')
+        self.assertEqual(fake.profile_params[('AdvOut', 'RecEncoder')], 'jim_nvenc')
+
+    def test_center_preset_falls_back_to_x264_without_configured_or_detected_encoder(self):
+        fake = MockObsV5Socket(profile_params={('Output', 'Mode'): 'Simple'})
+        obs = self._connect(fake)
+        with patch('obs_control.write_obs_center_bitrate_preset', return_value={}), \
+             patch('win_autostart.has_nvidia_nvenc', return_value=False):
+            obs.apply_recommended_output(target_720p30=True)
         self.assertEqual(fake.profile_params[('AdvOut', 'RecEncoder')], 'obs_x264')
 
     def test_center_runtime_auto_applies_720p30_preset_once(self):

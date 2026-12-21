@@ -497,7 +497,8 @@ class StabilizationTests(unittest.TestCase):
 
             sid = 'c' * 32
             (data_dir / f'{sid}.jsonl').write_text('\n'.join(json.dumps(_iracing_row(i)) for i in range(40)) + '\n', encoding='utf-8')
-            meta = {'id': sid, 'sim': 'iracing', 'name': 'Big', 'created': 100.0, 'ended': 140.0, 'duration': 40.0, 'version': 2}
+            meta = {'id': sid, 'sim': 'iracing', 'name': 'Big', 'created': 100.0, 'ended': 140.0,
+                    'duration': 40.0, 'version': 2, 'reservationId': '11111111-2222-4333-8444-555555555555'}
             (data_dir / f'{sid}.json').write_text(json.dumps(meta), encoding='utf-8')
 
             starts = []

@@ -137,7 +137,8 @@ class Runtime:
         auto_disk = bool(self.adapters[SIM_IRACING].reconcile_ibt) if SIM_IRACING in self.adapters else True
         source = IracingShmSource(
             on_row=self.ingest_row,
-            on_disconnect=lambda wall: self.ingest_disconnect(SIM_IRACING, wall),
+            on_disconnect=lambda wall, capture=None: self.ingest_disconnect(SIM_IRACING, wall, capture),
+            capture_context=self._capture_context if self.recorder.authorization_provider else None,
             on_error=self._on_iracing_error,
             backend=backend,
             idle_poll=idle_poll,
@@ -664,6 +665,11 @@ class Runtime:
     def command(self, name, body):
         done = threading.Event()
         result = {}
+        if name == 'start' and self.recorder.authorization_provider is not None:
+            authorization = self.recorder.authorization_provider()
+            if authorization is None:
+                raise ValueError('No hay una sesión de miembro autorizada activa para grabar.')
+            body = {**body, '_captureAuthorization': authorization}
         self.pending.put(('command', name, body, done, result), timeout=2)
         if not done.wait(15):
             raise ValueError('La operación sigue pendiente; revisa el estado antes de repetirla')
@@ -684,7 +690,8 @@ class Runtime:
         r = self.recorder
         if name == 'start':
             return dict(id=r.begin(time.monotonic(), name=str(body.get('name') or '')[:120] or None,
-                                   manual=True, sim=body.get('sim') or self.active_sim))
+                                   manual=True, sim=body.get('sim') or self.active_sim,
+                                   authorization=body.get('_captureAuthorization') if r.authorization_provider else None))
         if name == 'stop':
             r.finish()
         elif name == 'auto':
@@ -801,15 +808,20 @@ class Runtime:
                 continue
             with self.lock:
                 self._drain_pending_finish()
-                if task[0] == 'packet':
+                if task[0] in ('packet', 'disconnect'):
                     try:
-                        self.recorder.heartbeat(task[2])
-                        self.recorder.feed(task[1], task[2])
-                    except Exception as e:
-                        self.recorder.error = 'Error de registro: '+str(e)
-                elif task[0] == 'disconnect':
-                    try:
-                        self.recorder.on_sim_disconnect(task[1], task[2])
+                        provider = self.recorder.authorization_provider
+                        authorization = task[3] if len(task) > 3 else None
+                        current = provider() if provider is not None else None
+                        valid = provider is None or (authorization is not None and authorization == current)
+                        if valid and task[0] == 'packet':
+                            self.recorder.heartbeat(task[2])
+                            self.recorder.feed(task[1], task[2], authorization=authorization,
+                                               received_at=task[4] if len(task) > 4 else None)
+                        elif valid:
+                            self.recorder.on_sim_disconnect(task[1], task[2])
+                        elif self.recorder.meta:
+                            self.recorder.heartbeat(time.monotonic())
                     except Exception as e:
                         self.recorder.error = 'Error de registro: '+str(e)
                 elif task[0] == 'finish_recording':
@@ -830,7 +842,14 @@ class Runtime:
                         done.set()
             self.pending.task_done()
 
-    def ingest_row(self, row, wall=None):
+    def _capture_context(self):
+        # Keep the authorization and UTC sample time from the input side of the queue.
+        provider = self.recorder.authorization_provider
+        return (provider(), time.time()) if provider is not None else (None, None)
+
+    def ingest_row(self, row, wall=None, capture=None):
+        provider = self.recorder.authorization_provider
+        authorization, received_at = capture if capture is not None else self._capture_context()
         wall = time.monotonic() if wall is None else wall
         sim_id = row.get('sim') or SIM_FH6
         recording_meta = self.recorder.meta
@@ -864,21 +883,27 @@ class Runtime:
             self.last_packet_monotonic = now_mono
             self.last_sim_packet_monotonic[sim_id] = now_mono
             self.live['packets'] += 1
+        if provider is not None and authorization is None:
+            if self.recorder.auto_record_gate:
+                self.recorder.auto_record_gate(row)
+            return
         try:
-            self.pending.put_nowait(('packet', row, wall))
+            self.pending.put_nowait(('packet', row, wall, authorization, received_at))
         except queue.Full:
             with self.live_lock:
                 self.live['dropped'] += 1
 
-    def ingest_disconnect(self, sim_id, wall=None):
+    def ingest_disconnect(self, sim_id, wall=None, capture=None):
         wall = time.monotonic() if wall is None else wall
+        authorization, _ = capture if capture is not None else self._capture_context()
         try:
-            self.pending.put_nowait(('disconnect', sim_id, wall))
+            self.pending.put_nowait(('disconnect', sim_id, wall, authorization))
         except queue.Full:
             with self.live_lock:
                 self.live['dropped'] += 1
 
     def ingest(self, raw, wall=None):
+        capture = self._capture_context()
         wall = time.monotonic() if wall is None else wall
         try:
             row = decode(raw)
@@ -886,7 +911,7 @@ class Runtime:
             with self.live_lock:
                 self.live['invalid'] += 1
             return
-        self.ingest_row(row, wall=wall)
+        self.ingest_row(row, wall=wall, capture=capture)
 
     def listen(self, host, port):
         self.sock = socket.socket(socket.AF_INET,socket.SOCK_DGRAM)

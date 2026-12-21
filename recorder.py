@@ -50,6 +50,8 @@ class Recorder:
         self.require_gate_for_manual = bool(require_gate_for_manual)
         self.reservation_id_provider = reservation_id_provider
         self.auth_watchdog = auth_watchdog
+        self.authorization_provider = None
+        self.recording_authorization = None
         self._pending_obs_stop_sid = None
         self.auto = True
         self.meta = None
@@ -79,22 +81,21 @@ class Recorder:
         return self.ownership_path if self.ownership_path is not None else self.data / '.obs-owned.json'
 
     def _write_obs_lease(self):
-        if not self.meta:
-            return
+        """Called after the idle preflight, before OBS receives StartRecord."""
+        self.meta['obsStartPending'] = True
+        self.persist()
         path = self._lease_path()
-        try:
-            path.parent.mkdir(exist_ok=True, parents=True)
-            payload = dict(
-                sessionId=self.meta['id'],
-                dataPath=str(self.data.resolve()),
-                obsPort=getattr(self.obs, 'port', 4455),
-                startedAt=time.time(),
-            )
-            temporary = path.with_suffix('.tmp')
-            temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
-            temporary.replace(path)
-        except OSError:
-            pass
+        path.parent.mkdir(exist_ok=True, parents=True)
+        payload = dict(
+            sessionId=self.meta['id'],
+            dataPath=str(self.data.resolve()),
+            obsPort=getattr(self.obs, 'port', 4455),
+            startedAt=time.time(),
+        )
+        temporary = path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+        temporary.replace(path)
+        self._check_recording_authorization()
 
     def _read_obs_lease(self):
         path = self._lease_path()
@@ -125,12 +126,23 @@ class Recorder:
             return None
         return float(vstart) + max(0.0, float(tend) - float(tstart))
 
+    def _quarantine_video(self, meta, reason):
+        if self.require_gate_for_manual or self.authorization_provider or meta.get('reservationId'):
+            meta['videoQuarantined'] = True
+            meta.setdefault('videoQuarantineReason', reason)
+            meta['syncState'] = 'error'
+            meta['videoPath'] = None
+
     def _finalize_orphan_session(self, session_path, video_path=None):
         try:
             if not session_path.is_file():
                 return
             meta = json.loads(session_path.read_text(encoding='utf-8'))
-            if video_path and not meta.get('videoPath'):
+            if meta.get('id') != session_path.stem:
+                return
+            meta.pop('obsStartPending', None)
+            self._quarantine_video(meta, 'obs-recovered-stop')
+            if video_path and not meta.get('videoQuarantined') and not meta.get('videoPath'):
                 meta['videoPath'] = video_path
             if meta.get('ended') is None:
                 segments = meta.get('syncSegments') or []
@@ -143,8 +155,9 @@ class Recorder:
             temporary = session_path.with_suffix('.tmp')
             temporary.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
             temporary.replace(session_path)
+            return meta
         except (OSError, ValueError):
-            pass
+            return None
 
     def _find_legacy_orphan_session(self):
         if not self.data.is_dir():
@@ -164,8 +177,12 @@ class Recorder:
         if self.meta or self.obs.owned or not getattr(self.obs, 'enabled', False):
             return False
         lease = self._read_obs_lease()
-        legacy_path, legacy_meta = (None, None) if lease else self._find_legacy_orphan_session()
+        # In Center, a paused external recording is never proof of ownership.
+        legacy_path, legacy_meta = (None, None) if lease or self.require_gate_for_manual else self._find_legacy_orphan_session()
         if not lease and not legacy_meta:
+            return False
+        if lease and (str(lease.get('obsPort', 4455)) != str(getattr(self.obs, 'port', 4455))
+                      or not SESSION_ID_RE.fullmatch(str(lease['sessionId']))):
             return False
         status = getattr(self.obs, 'last_record_status', None)
         if status is None:
@@ -176,25 +193,37 @@ class Recorder:
                 status = request('GetRecordStatus')
             except Exception:
                 return False
-        if not isinstance(status, dict):
+        if not isinstance(status, dict) or not isinstance(status.get('outputActive'), bool):
             return False
-        active = bool(status.get('outputActive'))
-        if not active:
-            if lease:
-                session_dir = Path(lease.get('dataPath') or self.data)
-                self._finalize_orphan_session(session_dir / (lease['sessionId'] + '.json'))
-                self._clear_obs_lease()
-                self.revision += 1
-            return False
-
         target_path = None
         if lease:
-            lease_port = lease.get('obsPort')
-            if lease_port is None or int(lease_port) == int(getattr(self.obs, 'port', 4455)):
-                session_dir = Path(lease.get('dataPath') or self.data)
-                candidate = session_dir / (lease['sessionId'] + '.json')
-                target_path = candidate if candidate.is_file() else (self.data / (lease['sessionId'] + '.json'))
-        elif legacy_meta and status.get('outputPaused') is True:
+            session_dir = Path(lease.get('dataPath') or self.data)
+            target_path = session_dir / (lease['sessionId'] + '.json')
+            try:
+                meta = json.loads(target_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                return False
+            if not isinstance(meta, dict) or meta.get('id') != lease['sessionId']:
+                return False
+            self._pending_obs_stop_sid = lease['sessionId']
+            if not status['outputActive']:
+                restore = getattr(self.obs, 'restore_pending_start', None)
+                started = lease.get('startedAt')
+                if (meta.get('obsStartPending') and restore and isinstance(started, (int, float))
+                        and restore(started)):
+                    return False
+                self.complete_recovered_obs_stop()
+                return False
+            # Only use confirmed footage as a lower bound. The analysis clock
+            # may have advanced while OBS was paused or unavailable.
+            segments = meta.get('syncSegments') or []
+            baseline = segments[-1].get('videoStart') if segments else None
+            actual = status.get('outputDuration')
+            if (isinstance(baseline, (int, float)) and isinstance(actual, (int, float))
+                    and actual + 500 < baseline * 1000):
+                self.complete_recovered_obs_stop()
+                return False
+        elif legacy_meta and status['outputActive'] and status.get('outputPaused') is True:
             expected = self._expected_video_duration(legacy_meta)
             actual = status.get('outputDuration')
             if expected is not None and isinstance(actual, (int, float)) and abs(expected - actual / 1000.0) <= 5.0:
@@ -203,20 +232,10 @@ class Recorder:
         if target_path is None:
             return False
 
+        self._pending_obs_stop_sid = target_path.stem
         self.obs.owned = True
-        try:
-            video_path = self.obs.stop()
-        except Exception as exc:
-            self.obs.owned = False
-            self.error = str(exc)
-            self.obs.error = self.error
-            return False
-        self._finalize_orphan_session(target_path, video_path=video_path)
-        self._clear_obs_lease()
-        self.error = None
-        self.obs.error = None
-        self.revision += 1
-        return True
+        self.finish('obs-recovered-stop')
+        return not self.obs.owned
 
     def status(self):
         return dict(mode=self.mode, auto=self.auto, recording=self.meta['id'] if self.meta else None,
@@ -240,16 +259,29 @@ class Recorder:
             self.error = str(e)
             self.obs.error = self.error
             if self.meta:
+                if method in ('pause', 'resume', 'stop'):
+                    self._quarantine_video(self.meta, 'obs-' + method + '-unconfirmed')
                 self.meta['syncState'] = 'error'
                 self.meta['events'].append(dict(type='obs-error', t=self.t, message=self.error))
                 self.persist()
             return None
 
-    def begin(self, wall, row=None, name=None, manual=False, sim=None):
+    def _check_recording_authorization(self):
+        if self.authorization_provider is not None:
+            current = self.authorization_provider()
+            if current is None or current != self.recording_authorization:
+                raise ValueError('Cambió la autorización del centro durante el inicio de la grabación.')
+
+    def begin(self, wall, row=None, name=None, manual=False, sim=None, authorization=None, received_at=None):
         if self.meta:
             raise ValueError('Ya hay una sesión abierta')
-        if self.obs.owned:
+        if self.obs.owned or self._pending_obs_stop_sid:
             raise ValueError('OBS conserva una grabación pendiente. Reintenta finalizarla antes de grabar otra sesión.')
+        if self.authorization_provider is not None:
+            current = self.authorization_provider()
+            if current is None or (authorization is not None and current != authorization):
+                raise ValueError('No hay una sesión de miembro autorizada activa para grabar.')
+            authorization = current
         if self.auto_record_gate is not None and (not manual or self.require_gate_for_manual):
             if not self.auto_record_gate(row):
                 raise ValueError('No hay una sesión de miembro autorizada activa para grabar.')
@@ -272,10 +304,13 @@ class Recorder:
             name = f'Sesión libre {counter:03d}'
         sim_id = (row or {}).get('sim') or sim or SIM_FH6
         adapter = self._adapter(sim_id)
-        meta = dict(id=uuid.uuid4().hex, name='', created=time.time(),
+        meta = dict(id=uuid.uuid4().hex, name='', created=time.time() if received_at is None else received_at,
                     offset=0, version=2, automatic=not manual, events=[],
                     syncSegments=[], syncState='none', ended=None, videoPath=None)
-        if callable(self.reservation_id_provider):
+        if authorization is not None:
+            meta['reservationId'] = authorization[0]
+            meta['authorizationGeneration'] = authorization[1]
+        elif callable(self.reservation_id_provider):
             res_id = self.reservation_id_provider()
             if res_id:
                 meta['reservationId'] = str(res_id)
@@ -283,6 +318,7 @@ class Recorder:
         meta['name'] = name or adapter.default_session_name(meta)
         handle = (self.data/(meta['id']+'.jsonl')).open('a', encoding='utf-8')
         try:
+            self.recording_authorization = authorization
             self.meta = meta
             self.active_adapter = adapter
             self.file = handle
@@ -304,15 +340,34 @@ class Recorder:
                     prep_scene(sim_id)
                 except Exception:
                     pass
-            anchor = self.obs_call('start')
-            if self.obs.owned:
+            self._check_recording_authorization()
+            with_preflight = hasattr(self.obs, 'before_start')
+            if with_preflight:
+                self.obs.before_start = self._write_obs_lease
+            try:
+                anchor = self.obs_call('start')
+            finally:
+                if with_preflight:
+                    self.obs.before_start = None
+            if self.obs.owned and not with_preflight:
                 self._write_obs_lease()
+            if not getattr(self.obs, 'stop_pending', False):
+                meta.pop('obsStartPending', None)
+            if not self.obs.owned:
+                self._clear_obs_lease()
+            if self.error:
+                self._quarantine_video(meta, 'obs-start-unconfirmed')
+            self._check_recording_authorization()
             if anchor:
                 self.set_segment(anchor, wall, baseline=0)
             self.persist()
             self.revision += 1
             return self.meta['id']
         except Exception:
+            if self.obs.owned:
+                self._quarantine_video(meta, 'obs-start-interrupted')
+                self.finish('obs-start-interrupted')
+                raise
             try:
                 handle.close()
             except OSError:
@@ -350,10 +405,16 @@ class Recorder:
         self.meta['events'].append(dict(type='pause', t=self.t, reason=reason))
         anchor = self.obs_call('pause')
         self.paused_video = anchor['video'] if anchor else None
+        if self.authorization_provider is not None and (
+                not self.obs.enabled or (anchor and anchor.get('active') and anchor.get('paused'))):
+            # A confirmed garage pause can precede the Hub's notification of checkout.
+            self.meta['capturePausedAt'] = time.time()
         self.persist()
 
     def heartbeat(self, wall):
-        if self.meta and callable(self.auth_watchdog) and not self.auth_watchdog():
+        if self.meta and ((self.authorization_provider is not None
+                           and self.authorization_provider() != self.recording_authorization)
+                          or (callable(self.auth_watchdog) and not self.auth_watchdog())):
             self.finish('hub-auth-lost')
             return
         adapter_pause = getattr(self.active_adapter, 'pause_after', None)
@@ -362,63 +423,70 @@ class Recorder:
             self.pause()
 
     def complete_recovered_obs_stop(self, video_path=None):
-        """Finalize a pending session whose OBS recording was found already stopped after reconnect."""
+        """Finalize only the session named by the pending stop, including after restart."""
         if self.meta or self.obs.owned:
             return False
-        self._clear_obs_lease()
         target_sid = self._pending_obs_stop_sid
-        self._pending_obs_stop_sid = None
         if not target_sid:
             return False
-        file = self.data / (target_sid + '.json')
-        if not file.is_file():
+        lease = self._read_obs_lease()
+        directory = self.data
+        if lease and lease.get('sessionId') == target_sid:
+            directory = Path(lease.get('dataPath') or self.data)
+        meta = self._finalize_orphan_session(directory / (target_sid + '.json'), video_path)
+        if meta is None:
+            self.error = 'No se pudo recuperar la sesión pendiente de OBS.'
             return False
-        meta = json.loads(file.read_text(encoding='utf-8'))
-        if video_path and not meta.get('videoPath'):
-            meta['videoPath'] = video_path
-            tmp = file.with_suffix('.tmp')
-            tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
-            tmp.replace(file)
-        self.revision += 1
         if self.on_session_finished:
             try:
                 self.on_session_finished(meta)
-            except Exception:
-                pass
+            except Exception as error:
+                self.error = str(error)
+                return False
+        self._pending_obs_stop_sid = None
+        self._clear_obs_lease()
+        self.error = self.obs.error = None
+        self.revision += 1
         return True
+
+    def reconcile_obs(self):
+        """Retry unresolved commands even when the WebSocket never disconnected."""
+        if self.meta is None:
+            self.finish('obs-recovered-stop')
+            return
+        if self.authorization_provider and self.authorization_provider() != self.recording_authorization:
+            self._quarantine_video(self.meta, 'obs-authorization-changed')
+            self.finish('hub-auth-lost')
+            return
+        if getattr(self.obs, 'pause_interrupted', False) and not self.meta.get('videoQuarantined'):
+            self._quarantine_video(self.meta, 'obs-pause-interrupted')
+            self.persist()
+        if self.obs.owned and getattr(self.obs, 'stop_pending', False):
+            self.obs_call('stop')
+        if not self.obs.owned:
+            self.meta.pop('obsStartPending', None)
+            self._quarantine_video(self.meta, 'obs-output-lost')
+            self._clear_obs_lease()
+            self.persist()
 
     def finish(self, reason='manual'):
         if not self.meta:
             # Retry a failed stop without silently abandoning a recording we own.
-            if self.obs.owned:
-                path = self.obs_call('stop')
-                if not self.obs.owned:
-                    self._clear_obs_lease()
-                    target_sid = self._pending_obs_stop_sid or self.last_saved
-                    self._pending_obs_stop_sid = None
-                    if path and target_sid:
-                        file = self.data/(target_sid+'.json')
-                        if file.is_file():
-                            meta = json.loads(file.read_text(encoding='utf-8'))
-                            meta['videoPath'] = path
-                            tmp = file.with_suffix('.tmp')
-                            tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
-                            tmp.replace(file)
-                            self.revision += 1
-                            if self.on_session_finished:
-                                try:
-                                    self.on_session_finished(meta)
-                                except Exception:
-                                    pass
+            path = self.obs_call('stop') if self.obs.owned else None
+            if not self.obs.owned:
+                self.complete_recovered_obs_stop(path)
             return
+        was_owned = self.obs.owned
         path = self.obs_call('stop')
         still_owned = bool(self.obs.owned)
-        if not still_owned:
-            self._clear_obs_lease()
-            self._pending_obs_stop_sid = None
-        else:
+        if was_owned and not path:
+            self._quarantine_video(self.meta, 'obs-stop-unconfirmed')
+        if getattr(self.obs, 'pause_interrupted', False):
+            self._quarantine_video(self.meta, 'obs-pause-interrupted')
+        if still_owned:
             self._pending_obs_stop_sid = self.meta['id']
-        if path:
+            self._quarantine_video(self.meta, 'obs-stop-unconfirmed')
+        if path and not self.meta.get('videoQuarantined'):
             self.meta['videoPath'] = path
         self.meta['ended'] = time.time()
         self.meta['duration'] = self.t
@@ -429,6 +497,9 @@ class Recorder:
         try:
             self.persist()
             self.last_saved = self.meta['id']
+            if not still_owned:
+                self._clear_obs_lease()
+                self._pending_obs_stop_sid = None
         finally:
             if self.file:
                 try:
@@ -467,7 +538,18 @@ class Recorder:
             self.finish(getattr(adapter, 'end_reason', 'sim-disconnected'))
         self.block_auto = False
 
-    def feed(self, row, wall):
+    def feed(self, row, wall, authorization=None, received_at=None):
+        if self.authorization_provider is not None:
+            current = self.authorization_provider()
+            if self.meta and current != self.recording_authorization:
+                self.finish('hub-auth-lost')
+            if current is None:
+                if self.auto_record_gate:
+                    self.auto_record_gate(row)  # Request a throttled refresh.
+                return
+            if authorization is not None and current != authorization:
+                return
+            authorization = current
         sim_id = row.get('sim') or (self.meta.get('sim', SIM_FH6) if self.meta else SIM_FH6)
         if self.meta and self.meta.get('sim', SIM_FH6) != sim_id:
             return
@@ -509,11 +591,11 @@ class Recorder:
             if adapter.should_split(self.last_row, row, self.meta):
                 self.finish('new-event')
         if not self.meta:
-            if not self.auto or self.block_auto:
+            if not self.auto or self.block_auto or self.obs.owned or self._pending_obs_stop_sid:
                 return
             if self.auto_record_gate is not None and not self.auto_record_gate(row):
                 return
-            self.begin(wall, row)
+            self.begin(wall, row, authorization=authorization, received_at=received_at)
             adapter = self.active_adapter or adapter
 
         resumed = self.mode == 'paused'
@@ -521,12 +603,19 @@ class Recorder:
             # A resumed section advances by one sample, never by the pause length.
             self.t += 0 if resumed else max(0, wall-self.last)
         if resumed:
+            self.meta.pop('capturePausedAt', None)
             self.mode = 'recording'
             self.meta['events'].append(dict(type='resume', t=self.t))
             self.segment = None
             anchor = self.obs_call('resume')
+            if getattr(self.obs, 'pause_interrupted', False):
+                self._quarantine_video(self.meta, 'obs-pause-interrupted')
             if anchor:
                 self.set_segment(anchor, wall, baseline=self.paused_video)
+        # A slow OBS start/resume may have spanned a pilot change.
+        if self.authorization_provider is not None and self.authorization_provider() != authorization:
+            self.finish('hub-auth-lost')
+            return
         if adapter.update_metadata(self.meta, row):
             self.persist()
         row = dict(row, t=self.t, wall=wall, breakBefore=resumed,

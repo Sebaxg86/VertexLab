@@ -77,8 +77,10 @@
         const firstPct=lrows[0].lapDistPct,lastPct=lrows.at(-1).lapDistPct,firstSurface=lrows[0].trackSurface;
         if((Number.isFinite(firstPct)&&firstPct>0.05)||firstSurface===1||firstSurface===2)return false;
         if(Number.isFinite(lastPct)&&lastPct<0.90)return false;
-        if(index>0&&index<this.laps.length-1){
+        if((index>0||this.isIracing)&&index<this.laps.length-1){
           if(!this.isIracing)return true;
+          if(index===0&&!(Number.isFinite(lrows[0].lapTime)&&lrows[0].lapTime>=0&&lrows[0].lapTime<=1&&
+            lrows.some(r=>Number.isFinite(r.lapTime)&&r.lapTime>0)))return false;
           if(Number.isFinite(official)&&official>0)return true;
           const nextLap=this.laps[index+1],rEnd=lrows.at(-1),nStart=nextLap.rows[0];
           const dt=nStart.t-rEnd.t,step=Math.hypot(nStart.x-rEnd.x,nStart.z-rEnd.z);

@@ -78,13 +78,12 @@ class ConnectRuntime(Runtime):
             )
             self.recorder.auto_record_gate = self._center_auto_record_gate
             self.recorder.require_gate_for_manual = True
-            self.recorder.reservation_id_provider = lambda: self.hub_sync.active_reservation_id if self.hub_sync else None
-            self.recorder.auth_watchdog = lambda: bool(self.hub_sync and self.hub_sync.allows_auto_recording())
+            self.recorder.authorization_provider = self.hub_sync.capture_authorization
 
     def start_iracing(self, backend=None, idle_poll=1.0, active_wait=0.02, disk_logging_gate=None):
         gate = disk_logging_gate
         if gate is None and self.edition == CENTER:
-            gate = lambda: bool(self.hub_sync and self.hub_sync.allows_auto_recording())
+            gate = self.hub_sync.capture_authorization
         return super().start_iracing(
             backend=backend,
             idle_poll=idle_poll,
@@ -93,10 +92,11 @@ class ConnectRuntime(Runtime):
         )
 
     def _center_auto_record_gate(self, _row=None):
-        if not self.hub_sync or not self.hub_sync.is_configured():
+        if not self.hub_sync:
             return False
-        if self.hub_sync.allows_auto_recording():
-            self._recording_reservation_id = self.hub_sync.active_reservation_id
+        authorization = self.hub_sync.capture_authorization()
+        if authorization is not None:
+            self._recording_reservation_id = authorization[0]
             return True
         self.hub_sync.trigger_refresh_if_needed(min_interval=3.0)
         return False
@@ -104,31 +104,21 @@ class ConnectRuntime(Runtime):
     def _on_hub_heartbeat(self, res):
         if not isinstance(res, dict):
             return
-        res_id = res.get('active_reservation_id')
-        is_member = bool(res.get('is_member_session') is True and res_id)
         reason = res.get('reason') or 'hub-session-ended'
-        should_finish = False
-        target_sid = None
-        target_res_id = None
-        if self.lock.acquire(timeout=0.5):
-            try:
-                meta = self.recorder.meta
-                if meta:
-                    target_sid = meta.get('id')
-                    target_res_id = meta.get('reservationId') or self._recording_reservation_id
-                    if not is_member:
-                        should_finish = True
-                    elif target_res_id and res_id and res_id != target_res_id:
-                        should_finish = True
-            finally:
-                self.lock.release()
-        else:
+        # Check current state even if another callback completed while waiting for the runtime.
+        locked = self.lock.acquire(timeout=0.5)
+        try:
             meta = self.recorder.meta
-            if meta:
-                target_sid = meta.get('id')
-                target_res_id = meta.get('reservationId') or self._recording_reservation_id
-                if not is_member or (target_res_id and res_id and res_id != target_res_id):
-                    should_finish = True
+            if not meta:
+                return
+            target_sid = meta.get('id')
+            target_res_id = meta.get('reservationId')
+            authorization = self.hub_sync.capture_authorization()
+            should_finish = (authorization is None or authorization[0] != target_res_id
+                             or authorization != self.recorder.recording_authorization)
+        finally:
+            if locked:
+                self.lock.release()
         if should_finish:
             self.request_finish(reason, expected_sid=target_sid, expected_reservation_id=target_res_id)
             try:
@@ -155,8 +145,8 @@ class ConnectRuntime(Runtime):
         except Exception as err:
             logging.warning('Could not configure gated iRacing disk telemetry: %r', err)
 
-    def ingest_disconnect(self, sim_id, wall=None):
-        super().ingest_disconnect(sim_id, wall)
+    def ingest_disconnect(self, sim_id, wall=None, capture=None):
+        super().ingest_disconnect(sim_id, wall, capture)
         if sim_id == SIM_IRACING and self.edition == CENTER:
             timer = threading.Timer(2.0, self._ensure_center_iracing_ini)
             timer.daemon = True
@@ -260,6 +250,8 @@ class ConnectRuntime(Runtime):
 
     def ready(self):
         obs = self.recorder.obs
+        if self.recorder._pending_obs_stop_sid:
+            return False
         sim_source = self.config.values.get('simSource', SIM_IRACING)
         udp_ok = sim_source == SIM_IRACING or not self.live['udpError']
         return self.config.values['complete'] and udp_ok and (self.config.values['telemetryOnly'] or (obs.enabled and obs.ws is not None))
@@ -308,6 +300,9 @@ class ConnectRuntime(Runtime):
             obs.connect(self.config.values['obsPort'], self.config.password())
             self._obs_launching_until = 0.0
             self.recorder.recover_obs_recording()
+            if self.recorder._pending_obs_stop_sid:
+                self.setup_error = self.recorder.error
+                return False
             self._maybe_apply_center_obs_preset()
             self._refresh_obs_setup()
             self._maybe_autocomplete_center()
@@ -340,6 +335,21 @@ class ConnectRuntime(Runtime):
         if self.edition == CENTER:
             self._ensure_center_iracing_ini()
 
+    def _reconcile_obs(self):
+        recorder = self.recorder
+        recorder.reconcile_obs()
+        if recorder._pending_obs_stop_sid or getattr(recorder.obs, 'stop_pending', False):
+            recorder.auto = False
+            return
+        self.setup_error = None
+        recorder.auto = self.ready() and self.config.values['auto']
+        if recorder.meta is None:
+            recorder.mode = 'armed' if recorder.auto else 'idle'
+        elif recorder.obs.owned:
+            recorder.error = None
+            if recorder.mode == 'paused' and not (recorder.obs.last_record_status or {}).get('outputPaused'):
+                recorder.obs_call('pause')
+
     def watch_obs(self):
         while not self.monitor_stop.wait(2):
             if not self.lock.acquire(blocking=False):
@@ -347,13 +357,20 @@ class ConnectRuntime(Runtime):
             try:
                 obs = self.recorder.obs
                 probe = getattr(obs, 'probe_connection', None)
-                if obs.ws is not None and probe:
+                pending = self.recorder._pending_obs_stop_sid or getattr(obs, 'stop_pending', False)
+                if obs.ws is not None and (pending or (obs.owned and self.recorder.meta is None)):
+                    self._reconcile_obs()
+                elif obs.ws is not None and probe:
+                    was_owned = obs.owned
                     if not probe():
                         self.recorder.auto = False
                         if self.recorder.meta or obs.owned:
                             self.recorder.error = obs.error
                         else:
                             self.recorder.mode = 'idle'
+                    elif was_owned and (not obs.owned or (
+                            self.recorder.mode == 'paused' and getattr(obs, 'pause_interrupted', False))):
+                        self._reconcile_obs()
                     elif not self.recorder.meta and not obs.owned:
                         refresh = getattr(obs, 'refresh_recording_state', None)
                         if refresh:
@@ -373,13 +390,8 @@ class ConnectRuntime(Runtime):
                         reconnect_owned = getattr(obs, 'reconnect_owned', None)
                         if reconnect_owned:
                             try:
-                                rec_res = reconnect_owned(self.config.values['obsPort'], self.config.password())
-                                if rec_res.get('active') and self.recorder.meta is None:
-                                    self.recorder.finish('obs-recovered-stop')
-                                elif not rec_res.get('active') and self.recorder.meta is None:
-                                    self.recorder.complete_recovered_obs_stop()
-                                else:
-                                    self.recorder.error = None
+                                reconnect_owned(self.config.values['obsPort'], self.config.password())
+                                self._reconcile_obs()
                             except ValueError as err:
                                 self.recorder.error = str(err)
                 elif (
@@ -396,6 +408,8 @@ class ConnectRuntime(Runtime):
                         if self._connect_saved_obs(allow_launch=True):
                             self.recorder.auto = self.ready() and self.config.values['auto']
                             self.recorder.mode = 'armed' if self.recorder.auto else 'idle'
+            except (OSError, ValueError) as err:
+                self.recorder.error = str(err)
             finally:
                 self.lock.release()
 
@@ -829,8 +843,8 @@ class ConnectRuntime(Runtime):
                 meta = self.recorder.meta
                 if meta:
                     self.request_finish('hub-auth-lost', expected_sid=meta.get('id'), expected_reservation_id=meta.get('reservationId'))
-        self.hub_sync.start()
         heartbeat = self.hub_sync.send_heartbeat() if self.hub_sync.is_configured() else None
+        self.hub_sync.start()
         if self.hub_sync.is_configured():
             self.hub_sync.unblock_auth_queue()
         state = self.hub_sync.state()

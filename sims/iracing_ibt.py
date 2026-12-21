@@ -19,6 +19,8 @@ from sims.iracing_vars import (
 from sims.iracing_yaml import extract_official_race_result, extract_session_info, parse_iracing_yaml
 from sims.schema import GeoProjector, SIM_IRACING, is_finite_number
 
+IBT_FLUSH_GRACE_SECONDS = 4.0
+
 
 class IbtFile:
     """Reader for iRacing .ibt binary telemetry files (60 Hz + 360 Hz countAsTime channels)."""
@@ -360,6 +362,8 @@ def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=Tr
     live_segments = _extract_live_segments(live_rows or [])
 
     if not live_segments:
+        if session_meta.get('reservationId'):
+            return dict(session_meta), list(live_rows or [])
         # Standalone fallback: no live rows to anchor against.
         rows = []
         t_offset = 0.0
@@ -393,7 +397,8 @@ def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=Tr
             updated['duration'] = rows[-1]['t']
         return updated, rows
 
-    edge_tol = 0.025
+    # Live SessionTime is rounded to 4 decimals. Never pad capture windows by a whole tick.
+    edge_tol = 0.000051
     reconciled = []
     seg_idx = 0
     prev_seg_used = -1
@@ -401,7 +406,7 @@ def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=Tr
     prev_st = -1.0
     last_info = ibts[0].session_info
     used_ibts = []
-    seg_bounds = {}
+    segment_times = [[] for _ in live_segments]
 
     for ibt in ibts:
         mapper = IracingSampleMapper(ibt.var_headers)
@@ -435,15 +440,7 @@ def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=Tr
             row['breakBefore'] = break_before
             row['videoTime'] = _video_time_for(session_meta, mapped_t, prefer_latest=break_before)
             reconciled.append(compact_iracing_row(row) if compact else row)
-            bounds = seg_bounds.get(seg_idx)
-            if bounds is None:
-                seg_bounds[seg_idx] = [st, st, 1]
-            else:
-                if st < bounds[0]:
-                    bounds[0] = st
-                if st > bounds[1]:
-                    bounds[1] = st
-                bounds[2] += 1
+            segment_times[seg_idx].append(st)
             prev_t = mapped_t
             prev_st = st
             prev_seg_used = seg_idx
@@ -457,16 +454,23 @@ def reconcile_session_with_ibts(session_meta, live_rows, ibt_sources, compact=Tr
         return dict(session_meta), list(live_rows)
 
     # Verify full coverage of every live segment before replacing SHM telemetry.
-    for idx, seg in enumerate(live_segments):
-        seg_dur = seg['stEnd'] - seg['stStart']
-        if seg['sampleCount'] < 10 and seg_dur < 0.5:
-            continue
-        bounds = seg_bounds.get(idx)
-        if bounds is None:
+    for seg, times in zip(live_segments, segment_times):
+        if not times:
             return dict(session_meta), list(live_rows)
-        cov_min, cov_max, _ = bounds
-        if (cov_min - seg['stStart']) > 2.0 or (seg['stEnd'] - cov_max) > 2.0:
+        # A high global row count cannot compensate for a missing section between pits.
+        # Allow two 60 Hz ticks of jitter. Older sparse imports may lack one endpoint.
+        tolerance = 2 / 60 + edge_tol
+        edge_limit = tolerance if session_meta.get('reservationId') else 0.11
+        if times[0] - seg['stStart'] > edge_limit or seg['stEnd'] - times[-1] > edge_limit:
             return dict(session_meta), list(live_rows)
+        idx = 0
+        for st in seg['sts']:
+            if st < times[0] or st > times[-1]:
+                continue
+            while idx < len(times) and times[idx] < st - tolerance:
+                idx += 1
+            if idx == len(times) or times[idx] > st + tolerance:
+                return dict(session_meta), list(live_rows)
     if live_rows and len(reconciled) < int(math.floor(len(live_rows) * 0.85)):
         return dict(session_meta), list(live_rows)
 
@@ -539,6 +543,66 @@ def _wait_for_stable_file(path, stability_seconds=0.3, timeout=3.0, poll=0.05):
         time.sleep(min(poll, max(0.0, deadline - now)))
 
 
+def find_center_ibts(directories, meta, live_st_range, authorization):
+    """Resolve a single Center capture in the uploader, never a general search on retry."""
+    observed = meta.get('ibtCandidates')
+    created, ended = meta.get('created'), meta.get('ended')
+    if (not isinstance(observed, list) or not meta.get('reservationId')
+            or not is_finite_number(created) or not is_finite_number(ended) or created > ended
+            or meta.get('iracingSessionNum') is None or live_st_range is None):
+        return []
+
+    paths = {Path(p).resolve() for p in observed if p}
+    file_ids = meta.get('ibtCandidateIds', {})
+    deadline = ended + IBT_FLUSH_GRACE_SECONDS
+    # Only a fresh snapshot and two positive online IDs permit a late discovery.
+    # Allow a final flush even if an earlier pit exit already produced a candidate.
+    online = all(is_finite_number(meta.get(k)) and meta[k] > 0
+                 for k in ('iracingSessionId', 'iracingSubSessionId'))
+    expected = (meta['reservationId'], meta.get('authorizationGeneration'))
+    late = set()
+    if (online and expected[1] is not None and meta.get('ibtDiscoverUntil') == deadline
+            and authorization() == expected):
+        delay = min(IBT_FLUSH_GRACE_SECONDS, deadline - time.time())
+        if delay > 0:
+            time.sleep(delay)
+        for directory in directories:
+            if authorization() != expected:
+                break
+            for path in Path(directory).glob('*.ibt'):
+                try:
+                    path = path.resolve()
+                    if path not in paths and created <= path.stat().st_mtime <= deadline:
+                        late.add(path)
+                except OSError:
+                    continue
+
+    def belongs_to_capture(path, stat, disk, info):
+        if not created - 1 <= stat.st_mtime <= deadline:
+            return False
+        if any(meta.get(k) is not None and info.get(k) != meta[k] for k in ('trackId', 'carId')):
+            return False
+        if path in late:
+            return authorization() == expected and int(created) <= disk.session_start_date <= ended
+        # A reused filename is not proof of ownership. Permit clock skew only for
+        # observed online files with exact IDs, also verified by find_matching_ibts.
+        identity = file_ids.get(str(path))
+        if identity is not None and identity != [stat.st_dev, stat.st_ino]:
+            return False
+        if not online or identity is None:
+            return int(created) - 1 <= disk.session_start_date <= ended
+        return disk.session_start_date <= ended or stat.st_mtime <= ended
+
+    matched = find_matching_ibts(
+        directories, meta, started_after=created, live_st_range=live_st_range,
+        candidate_paths=paths | late, stability_seconds=0.2, timeout=1.0,
+        candidate_filter=belongs_to_capture,
+    )
+    if late and authorization() != expected:
+        return [path for path in matched if path not in late]
+    return matched
+
+
 def find_matching_ibts(
     telemetry_dir,
     session_meta,
@@ -547,6 +611,7 @@ def find_matching_ibts(
     stability_seconds=0.0,
     timeout=0.0,
     candidate_paths=None,
+    candidate_filter=None,
 ):
     """Locate all .ibt files in telemetry_dir (single path or iterable) matching session_meta, chronologically."""
     candidate_keys = None
@@ -664,6 +729,8 @@ def find_matching_ibts(
             if parsed is None:
                 continue
             _, disk, info = parsed
+            if candidate_filter is not None and not candidate_filter(path, stat, disk, info):
+                continue
             cand_sub = info.get('iracingSubSessionId')
             cand_sid = info.get('iracingSessionId')
             has_exact_session_ids = bool(target_sub and cand_sub == target_sub and target_sid and cand_sid == target_sid)

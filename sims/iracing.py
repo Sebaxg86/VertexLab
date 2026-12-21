@@ -4,8 +4,7 @@ import logging
 import os
 from pathlib import Path
 
-from sims.iracing_ibt import IbtFile, find_matching_ibts, reconcile_session_with_ibts
-from sims.iracing_yaml import extract_official_race_result
+from sims.iracing_ibt import IBT_FLUSH_GRACE_SECONDS, find_matching_ibts, reconcile_session_with_ibts
 from sims.iracing_replay import (
     IracingReplayWatcher,
     candidate_iracing_telemetry_dirs,
@@ -73,6 +72,7 @@ class IracingAdapter:
             ('trackId', 'trackId'),
             ('trackConfig', 'trackConfig'),
             ('carId', 'carId'),
+            ('iracingSessionId', 'iracingSessionId'),
             ('iracingSubSessionId', 'iracingSubSessionId'),
             ('sessionNum', 'iracingSessionNum'),
         ):
@@ -190,7 +190,7 @@ class IracingAdapter:
                 continue
         return snap
 
-    def _collect_new_ibts(self, baseline, created=None):
+    def _collect_new_ibts(self, baseline, created=None, file_ids=None):
         candidates = []
         seen = set()
         for directory in self._ibt_search_dirs():
@@ -211,6 +211,8 @@ class IracingAdapter:
                         if created is None or st.st_mtime >= float(created) - 5.0:
                             seen.add(key)
                             candidates.append(str(rp))
+                            if file_ids is not None:
+                                file_ids[str(rp)] = [st.st_dev, st.st_ino]
             except OSError:
                 continue
         return sorted(candidates)
@@ -252,9 +254,15 @@ class IracingAdapter:
 
         # Record .ibt files created/modified during this session so delayed retries never grab another pilot's file.
         if ibt_baseline is not None and self.telemetry_dir:
-            cand_paths = self._collect_new_ibts(ibt_baseline, created=updated.get('created'))
-            if cand_paths:
+            file_ids = {}
+            cand_paths = self._collect_new_ibts(ibt_baseline, created=updated.get('created'), file_ids=file_ids)
+            if cand_paths or self.defer_ibt_reconcile:
                 updated['ibtCandidates'] = cand_paths
+                if self.defer_ibt_reconcile and updated.get('ended') and updated.get('reservationId'):
+                    # Only this completed capture may discover delayed files. Old queue entries
+                    # without a snapshot never get an unrestricted directory search.
+                    updated['ibtDiscoverUntil'] = updated['ended'] + IBT_FLUSH_GRACE_SECONDS
+                    updated['ibtCandidateIds'] = file_ids
                 changed = True
 
         # Defer heavy .ibt/replay waits in Center mode so phase transitions never stall StartRecord.

@@ -7,7 +7,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from center_hub import CenterHubSync, remux_mp4_faststart
+from center_hub import CenterHubSync, _AuthHttpError, _clean_vertex_meta, remux_mp4_faststart
 from connect_config import ConnectConfig
 from connect_service import ConnectRuntime
 from edition import CENTER, PERSONAL, current_edition
@@ -130,6 +130,22 @@ class EditionTests(unittest.TestCase):
 
 
 class CenterHubSyncTests(unittest.TestCase):
+    def setUp(self):
+        if os.name != 'nt':
+            # These tests exercise the Hub, not DPAPI. On Windows keep the real round-trip.
+            tokens = {}
+            def fake_secret(value, decrypt=False):
+                if not value:
+                    return ''
+                if decrypt:
+                    return tokens[value]
+                key = f'test-secret-{len(tokens)}'
+                tokens[key] = value
+                return key
+            mock = patch('connect_config.protect_password', side_effect=fake_secret)
+            mock.start()
+            self.addCleanup(mock.stop)
+
     def _write_sample_session(self, data_dir: Path, sid: str, with_video=True):
         rows = []
         # 2 complete laps (lap 0 and lap 1) around a circle so telemetry.analyze finds valid laps
@@ -166,6 +182,7 @@ class CenterHubSyncTests(unittest.TestCase):
         meta = {
             'id': sid,
             'name': 'Laguna Seca Test',
+            'reservationId': '00000000-0000-4000-8000-000000009002',
             'sim': 'iracing',
             'version': 2,
             'offset': 0,
@@ -202,6 +219,28 @@ class CenterHubSyncTests(unittest.TestCase):
 
         (data_dir / f'{sid}.json').write_text(json.dumps(meta), encoding='utf-8')
         return meta
+
+    def test_queue_or_ingest_mismatch_quarantines_without_sending_media(self):
+        for conflict in ('missing', 'queue', 'server'):
+            with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = ConnectConfig(root / 'connect.json', default_data=root)
+                cfg.set_hub(enabled=True, hub_url='https://hub.example.test', token='x' * 48)
+                hub = CenterHubSync(cfg, root, lambda: {})
+                meta = self._write_sample_session(root, 'conflicting')
+                if conflict == 'missing':
+                    del meta['reservationId']
+                    (root / 'conflicting.json').write_text(json.dumps(meta))
+                hub.enqueue_session(meta)
+                if conflict == 'queue':
+                    hub._queue[0]['reservation_id'] = 'other'
+                with patch.object(hub, '_request_json', return_value={
+                        'accepted': True, 'session_id': 'ok', 'reservation_id': 'other'}) as post, \
+                        patch.object(hub, '_upload_media') as upload:
+                    hub.process_pending_once()
+                    self.assertEqual(hub._queue[0]['status'], 'quarantined')
+                    self.assertEqual(post.call_count, int(conflict == 'server'))
+                    upload.assert_not_called()
 
     def test_config_roundtrip_and_end_to_end_sync(self):
         received = {
@@ -594,6 +633,102 @@ class CenterMemberGateTests(unittest.TestCase):
             'carName': 'BMW M2 Racing (G87)',
             'sessionType': 'Practice',
         }
+
+    def _authorize(self, runtime, reservation):
+        hub = runtime.hub_sync
+        hub._request_json = lambda *a, **kw: {
+            'ok': True, 'active_reservation_id': reservation, 'is_member_session': reservation is not None,
+        }
+        return hub.send_heartbeat()
+
+    def test_auth_errors_revoke_immediately_and_old_replies_cannot_override_guest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, _, _ = self._make_runtime(tmp)
+            try:
+                hub = runtime.hub_sync
+                for code in (401, 403):
+                    self._authorize(runtime, 'A')
+                    before = hub.capture_authorization()
+                    self._authorize(runtime, 'A')
+                    self.assertEqual(hub.capture_authorization(), before)
+                    with patch.object(hub, '_request_json', side_effect=_AuthHttpError(f'HTTP {code}')):
+                        self.assertIsNone(hub.send_heartbeat())
+                    self.assertIsNone(hub.capture_authorization())
+                    self._authorize(runtime, 'A')
+                    self.assertNotEqual(hub.capture_authorization(), before)
+
+                for reconfigure in (False, True):
+                    def late_response(*args, **kwargs):
+                        if reconfigure:
+                            hub.reset_authorization()
+                        self._authorize(runtime, None)
+                        return {'is_member_session': True, 'active_reservation_id': 'A'}
+                    hub._request_json = late_response
+                    self.assertIsNone(hub.send_heartbeat())
+                    self.assertIsNone(hub.capture_authorization())
+
+                with patch('center_hub.time') as clock:
+                    clock.monotonic.side_effect = [100.0, 116.0]
+                    self.assertIsNone(self._authorize(runtime, 'stale'))
+                self.assertFalse(hub.allows_auto_recording())
+            finally:
+                runtime.close()
+
+    def test_backlog_drops_old_packets_disconnects_and_guest_samples_before_new_pilot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, _, data_dir = self._make_runtime(tmp)
+            try:
+                with runtime.lock:
+                    self._authorize(runtime, 'A')
+                    runtime.recorder.feed(dict(self._iracing_row(), lap=1), 10.0)
+                    runtime.ingest_row(dict(self._iracing_row(), lap=2), 11.0)
+                    self._authorize(runtime, None)
+                    runtime.ingest_row(dict(self._iracing_row(), lap=3), 12.0)
+                    self._authorize(runtime, 'B')
+                    runtime.ingest_row(dict(self._iracing_row(), lap=4), 13.0)
+                    runtime.ingest_disconnect('iracing', 14.0)
+                    runtime.hub_sync.reset_authorization()
+                    self._authorize(runtime, 'B')
+                    runtime.ingest_row(dict(self._iracing_row(), lap=5), 15.0)
+                runtime.pending.join()
+                with runtime.lock:
+                    self.assertIsNotNone(runtime.recorder.meta, runtime.recorder.error)
+                    self.assertEqual(runtime.recorder.meta['reservationId'], 'B')
+                    path = data_dir / (runtime.recorder.meta['id'] + '.jsonl')
+                    self.assertEqual([json.loads(line)['lap'] for line in path.read_text().splitlines()], [5])
+                    self.assertEqual(len(list(data_dir.glob('*.jsonl'))), 2)
+            finally:
+                runtime.close()
+
+    def test_first_row_uses_receipt_time_even_if_queue_delays_begin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, _, _ = self._make_runtime(tmp)
+            try:
+                self._authorize(runtime, 'A')
+                with runtime.lock:
+                    authorization, now = runtime._capture_context()
+                    runtime.ingest_row(self._iracing_row(), 10.0, capture=(authorization, now - 3.0))
+                runtime.pending.join()
+                self.assertEqual(runtime.recorder.meta['created'], now - 3.0)
+            finally:
+                runtime.close()
+
+    def test_terminal_pause_uses_confirmed_capture_end_and_resume_clears_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, _, _ = self._make_runtime(tmp)
+            try:
+                with runtime.lock:
+                    self._authorize(runtime, 'A')
+                    recorder = runtime.recorder
+                    recorder.feed(self._iracing_row(), 10.0)
+                    recorder.pause()
+                    paused = recorder.meta['capturePausedAt']
+                    self.assertEqual(_clean_vertex_meta(dict(recorder.meta, ended=paused + 15))['ended'], paused)
+                    recorder.feed(self._iracing_row(), 11.0)
+                    self.assertNotIn('capturePausedAt', recorder.meta)
+                    self.assertEqual(_clean_vertex_meta(dict(recorder.meta, ended=paused + 15))['ended'], paused + 15)
+            finally:
+                runtime.close()
 
     def test_guest_session_blocks_auto_recording_and_triggers_throttled_refresh(self):
         with tempfile.TemporaryDirectory() as tmp:

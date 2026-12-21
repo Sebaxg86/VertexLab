@@ -141,9 +141,15 @@ def analyze(rows):
             return False
         if isinstance(last_pct, (int, float)) and not isinstance(last_pct, bool) and math.isfinite(last_pct) and last_pct < 0.90:
             return False
-        if 0 < index < len(laps)-1:
+        if (index > 0 or is_iracing) and index < len(laps)-1:
             if not is_iracing:
                 return True
+            if index == 0:
+                start_clock = lrows[0].get('lapTime')
+                if (not isinstance(start_clock, (int, float)) or isinstance(start_clock, bool)
+                        or not 0 <= start_clock <= 1
+                        or not any(isinstance(r.get('lapTime'), (int, float)) and r['lapTime'] > 0 for r in lrows)):
+                    return False
             if isinstance(official, (int, float)) and not isinstance(official, bool) and math.isfinite(official) and official > 0:
                 return True
             next_lap = laps[index + 1]

@@ -279,12 +279,14 @@ class IracingShmReader:
             session_key = (
                 self.session_info.get('trackId'),
                 self.session_info.get('trackConfig'),
+                self.session_info.get('iracingSessionId'),
                 self.session_info.get('iracingSubSessionId'),
             )
             if self._last_session_key is not None and session_key != self._last_session_key:
                 self._projector.reset()
                 if self._mapper is not None:
                     self._mapper.reset_dead_reckoning()
+                    self._mapper.reset_lap_tracker()
                 self._last_tick = -1
             self._last_session_key = session_key
 
@@ -332,6 +334,7 @@ class IracingShmSource:
         auto_start_disk_telemetry=True,
         telem_broadcaster=None,
         disk_logging_gate=None,
+        capture_context=None,
     ):
         self.on_row = on_row
         self.on_disconnect = on_disconnect
@@ -342,6 +345,11 @@ class IracingShmSource:
         self.auto_start_disk_telemetry = bool(auto_start_disk_telemetry)
         self._telem_broadcaster = telem_broadcaster or broadcast_telem_command
         self.disk_logging_gate = disk_logging_gate
+        self.capture_context = capture_context
+        self._disk_lock = threading.RLock()
+        self._disk_owner = None
+        self._disk_stop_pending = False
+        self._disk_driving = False
         self._last_disk_cmd_monotonic = None
         self._last_stop_cmd_monotonic = None
         self._stop = threading.Event()
@@ -350,23 +358,64 @@ class IracingShmSource:
 
     def stop_disk_telemetry(self):
         """Ask iRacing to stop writing the current .ibt file."""
-        if not self.reader.connected:
-            return False
-        sent = bool(self._telem_broadcaster(IRSDK_TELEM_CMD_STOP))
-        self._last_stop_cmd_monotonic = time.monotonic()
-        logging.info('IRSDK disk telemetry stop broadcast (sent=%s)', sent)
-        return sent
+        with self._disk_lock:
+            if not self.reader.connected:
+                return False
+            if self._disk_owner is not None:
+                self._disk_stop_pending = True
+            self._disk_owner = None
+            self._last_disk_cmd_monotonic = None
+            sent = bool(self._telem_broadcaster(IRSDK_TELEM_CMD_STOP))
+            self._last_stop_cmd_monotonic = time.monotonic()
+            logging.info('IRSDK disk telemetry stop broadcast (sent=%s)', sent)
+            return sent
 
     def flush_disk_telemetry(self):
         """Ask iRacing to close/flush the current .ibt file and roll to a new one if authorized."""
-        if not self.reader.connected:
-            return False
-        if self.disk_logging_gate is not None and not self.disk_logging_gate():
-            self.stop_disk_telemetry()
-            return False
-        sent = bool(self._telem_broadcaster(IRSDK_TELEM_CMD_RESTART))
-        logging.info('IRSDK disk telemetry restart/flush broadcast (sent=%s)', sent)
-        return sent
+        with self._disk_lock:
+            if not self.reader.connected:
+                return False
+            if self.disk_logging_gate is not None:
+                owner = self.disk_logging_gate()
+                if (not owner or self._disk_stop_pending
+                        or (owner is not True and (owner != self._disk_owner or not self._disk_driving))):
+                    self.stop_disk_telemetry()
+                    return False
+            sent = bool(self._telem_broadcaster(IRSDK_TELEM_CMD_RESTART))
+            logging.info('IRSDK disk telemetry restart/flush broadcast (sent=%s)', sent)
+            return sent
+
+    def _update_disk_logging(self, row):
+        """Serialize disk commands with the recorder's asynchronous STOP/RESTART."""
+        with self._disk_lock:
+            active = row.get('isDiskLoggingActive')
+            enabled = row.get('isDiskLoggingEnabled')
+            self._disk_driving = bool(row.get('active'))
+            now = time.monotonic()
+            if self.disk_logging_gate is not None:
+                owner = self.disk_logging_gate()
+                if self._disk_stop_pending and active is False:
+                    self._disk_stop_pending = False
+                # Center passes (reservation, generation). A new member must never adopt
+                # another member's open file, even if no guest tick occurred in between.
+                changed = self._disk_owner is not None and owner != self._disk_owner
+                unknown = active is True and not self._disk_owner
+                if changed or unknown or self._disk_stop_pending or not owner:
+                    if changed or active is True:
+                        self._disk_stop_pending = True
+                    retry_due = self._last_stop_cmd_monotonic is None or now - self._last_stop_cmd_monotonic >= 2.0
+                    if changed or (retry_due and (self._disk_stop_pending or enabled is True)):
+                        self.stop_disk_telemetry()
+                    return
+                self._disk_owner = owner
+                want_start = self._disk_driving and (enabled is False or active is False)
+            else:
+                want_start = enabled is False or (self._disk_driving and active is False)
+            if self.auto_start_disk_telemetry and want_start:
+                if self._last_disk_cmd_monotonic is None or now - self._last_disk_cmd_monotonic >= 3.0:
+                    sent = bool(self._telem_broadcaster(IRSDK_TELEM_CMD_START))
+                    self._last_disk_cmd_monotonic = now
+                    logging.info('IRSDK disk telemetry start broadcast (sent=%s)', sent)
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -379,7 +428,10 @@ class IracingShmSource:
     def _run(self):
         while not self._stop.is_set():
             try:
+                # A heartbeat can switch pilots while reading SHM or broadcasting STOP.
+                capture = (self.capture_context(),) if self.capture_context is not None else ()
                 event, row = self.reader.poll()
+                wall = time.monotonic()
             except Exception as exc:
                 self.error = str(exc)
                 if self.on_error:
@@ -389,43 +441,18 @@ class IracingShmSource:
 
             if event == 'row' and row is not None:
                 self.error = None
-                gate_allowed = True if self.disk_logging_gate is None else bool(self.disk_logging_gate())
-                disk_enabled = row.get('isDiskLoggingEnabled')
-                disk_active = row.get('isDiskLoggingActive')
-                if self.auto_start_disk_telemetry and gate_allowed:
-                    want_start = (
-                        (bool(row.get('active')) and (disk_enabled is False or disk_active is False))
-                        if self.disk_logging_gate is not None
-                        else ((disk_enabled is False) or (bool(row.get('active')) and disk_active is False))
-                    )
-                    if want_start:
-                        now = time.monotonic()
-                        if self._last_disk_cmd_monotonic is None or (now - self._last_disk_cmd_monotonic) >= 3.0:
-                            sent = bool(self._telem_broadcaster(IRSDK_TELEM_CMD_START))
-                            self._last_disk_cmd_monotonic = now
-                            logging.info(
-                                'IRSDK disk telemetry auto-start broadcast (enabled=%s, active=%s, sent=%s)',
-                                disk_enabled,
-                                disk_active,
-                                sent,
-                            )
-                elif not gate_allowed and disk_active is True:
-                    now = time.monotonic()
-                    if self._last_stop_cmd_monotonic is None or (now - self._last_stop_cmd_monotonic) >= 2.0:
-                        sent = bool(self._telem_broadcaster(IRSDK_TELEM_CMD_STOP))
-                        self._last_stop_cmd_monotonic = now
-                        logging.info(
-                            'IRSDK disk telemetry stop broadcast (unauthorized/guest, active=%s, sent=%s)',
-                            disk_active,
-                            sent,
-                        )
-                self.on_row(row, time.monotonic())
+                self._update_disk_logging(row)
+                self.on_row(row, wall, *capture)
                 self.reader.backend.wait_data(self.active_wait)
             elif event == 'disconnected':
-                self._last_disk_cmd_monotonic = None
-                self._last_stop_cmd_monotonic = None
+                with self._disk_lock:
+                    self._last_disk_cmd_monotonic = None
+                    self._last_stop_cmd_monotonic = None
+                    self._disk_owner = None
+                    self._disk_stop_pending = False
+                    self._disk_driving = False
                 if self.on_disconnect:
-                    self.on_disconnect(time.monotonic())
+                    self.on_disconnect(wall, *capture)
                 self._stop.wait(self.idle_poll)
             else:
                 if self.reader.connected:
@@ -438,6 +465,8 @@ class IracingShmSource:
         if self._thread and self._thread is not threading.current_thread():
             self._thread.join(timeout=1.5)
         self._thread = None
+        if self.disk_logging_gate is not None and (self._disk_owner or self._disk_stop_pending):
+            self.stop_disk_telemetry()
         self.reader.close()
 
     def status(self):

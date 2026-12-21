@@ -142,14 +142,25 @@ def _local_obs_hosts(preferred=None):
     return unique[:4]
 
 
+class _OBSRejected(ValueError):
+    """An explicit negative reply, as distinct from an unconfirmed command."""
+
+
 class OBS:
     STATE_TIMEOUT = 5.0
+    START_TIMEOUT = 10.0
     STATE_POLL = .05
     ANCHOR_SAMPLES = 5
     ANCHOR_INTERVAL = .01
     def __init__(self):
         self.ws = None
         self.owned = False
+        self.stop_pending = False
+        self.before_start = None
+        self._paused_duration = None
+        self.pause_interrupted = False
+        self._start_deadline = 0.0
+        self._owned_duration = 0
         self.enabled = False
         self.error = None
         self.port = 4455
@@ -178,6 +189,41 @@ class OBS:
         paused = bool(status.get('outputPaused'))
         self.external_recording = active and not self.owned
         self.external_paused = active and paused and not self.owned
+        duration = status.get('outputDuration')
+        if self.owned and active and isinstance(duration, (int, float)):
+            self._owned_duration = max(self._owned_duration, duration)
+
+    def _reconcile_owned(self, status):
+        """Only an explicit idle status or a replaced output releases a pending stop."""
+        if not isinstance(status, dict) or not isinstance(status.get('outputActive'), bool):
+            raise ValueError('OBS no confirmó el estado de la grabación')
+        active = status['outputActive']
+        duration = status.get('outputDuration')
+        if self._paused_duration is not None and (not active or status.get('outputPaused') is not True
+                                                   or duration != self._paused_duration):
+            # The end of a garage pause can be used as the last recorded instant
+            # only when OBS did not append any frames while we were paused.
+            self.pause_interrupted = True
+        if active and isinstance(duration, (int, float)) and duration + 500 < self._owned_duration:
+            # An output can be replaced even while the socket remains open.
+            self.owned = False
+        elif not active and time.monotonic() >= self._start_deadline:
+            self.owned = False
+        if not self.owned:
+            self.stop_pending = False
+            self._start_deadline = 0.0
+            self._owned_duration = 0
+        self._update_record_state(status)
+        return active and self.owned
+
+    def restore_pending_start(self, started_at):
+        """Continue watching a queued StartRecord if Connect restarted mid-command."""
+        remaining = self.START_TIMEOUT - max(0, time.time() - started_at)
+        if remaining <= 0:
+            return False
+        self.owned = self.stop_pending = True
+        self._start_deadline = time.monotonic() + remaining
+        return True
 
     def _open_socket(self, port):
         import websocket
@@ -339,6 +385,8 @@ class OBS:
                 pass
             self.ws = None
         target_port = int(self.port if port is None else port)
+        if target_port != self.port:
+            raise ValueError('La grabación pendiente pertenece a otro puerto de OBS')
         if not 1 <= target_port <= 65535:
             raise ValueError('Puerto OBS inválido')
         candidate_password = password if password else self.password
@@ -379,16 +427,8 @@ class OBS:
             self.password = used_password
             self.enabled = True
             self.error = None
-            status = self.last_record_status or {}
-            active = bool(status.get('outputActive'))
-            if active:
-                # Preserve ownership of our recording; do not flag it as external.
-                self.external_recording = False
-                self.external_paused = False
-            else:
-                self.owned = False
-                self.external_recording = False
-                self.external_paused = False
+            status = self.last_record_status
+            active = self._reconcile_owned(status)
             return dict(active=active, paused=bool(status.get('outputPaused')), owned=self.owned)
         except Exception as e:
             stage = getattr(e, '_obs_stage', 'connect')
@@ -438,10 +478,14 @@ class OBS:
                     continue
                 response = message['d']
                 if not response['requestStatus']['result']:
-                    raise ValueError(f"OBS {name}: {response['requestStatus'].get('comment', 'solicitud rechazada')}")
+                    raise _OBSRejected(f"OBS {name}: {response['requestStatus'].get('comment', 'solicitud rechazada')}")
                 return response.get('responseData', {})
             raise TimeoutError('OBS no respondió')
-        except (OSError, ConnectionError) as e:
+        except _OBSRejected:
+            raise
+        except Exception as e:
+            # websocket-client also raises WebSocketException subclasses that
+            # are not OSError. A dead connection must enter the reconnect path.
             self.disconnect()
             raise ValueError('Se perdió la conexión con OBS') from e
 
@@ -956,7 +1000,10 @@ class OBS:
         timeout = ws.gettimeout()
         try:
             ws.settimeout(.25)
-            self.request('GetVersion')
+            if self.owned:
+                self._reconcile_owned(self.request('GetRecordStatus'))
+            else:
+                self.request('GetVersion')
             return True
         except Exception:
             try:
@@ -1029,56 +1076,83 @@ class OBS:
     def start(self):
         if not self.enabled:
             return None
+        if self.owned:
+            raise ValueError('OBS conserva una grabación pendiente')
         status = self.request('GetRecordStatus')
         self._update_record_state(status)
-        if status['outputActive']:
+        if status.get('outputActive') is not False:
             raise ValueError('OBS ya graba por tu cuenta; VertexLab no modificará esa grabación')
-        self.request('StartRecord')
+        # Persist the session identity before sending. A lost reply can mean that
+        # OBS is already recording, even though the caller never saw an ACK.
+        if self.before_start:
+            self.before_start()
         self.owned = True
+        self.stop_pending = True
+        self._paused_duration = None
+        self.pause_interrupted = False
+        self._owned_duration = 0
+        self._start_deadline = time.monotonic() + self.START_TIMEOUT
         self.external_recording = False
         self.external_paused = False
         try:
-            anchor = self.wait_state(True, False, 'OBS no confirmó el inicio de la grabación', timeout=10.0)
-            return self.settled_anchor(anchor)
-        except Exception:
             try:
-                status = self.request('GetRecordStatus')
-                self._update_record_state(status)
-                if not status.get('outputActive'):
-                    self.owned = False
-                    self.external_recording = False
-                    self.external_paused = False
-                else:
-                    self.request('StopRecord')
-                    self.wait_state(False, message='OBS no confirmó la finalización', timeout=5.0)
-                    self.owned = False
-                    self.external_recording = False
-                    self.external_paused = False
-            except Exception:
-                # Keep self.owned=True when status/stop cannot be confirmed so recovery retries StopRecord.
-                pass
+                self.request('StartRecord')
+            except _OBSRejected:
+                self.owned = self.stop_pending = False
+                self._start_deadline = 0.0
+                raise
+            anchor = self.wait_state(True, False, 'OBS no confirmó el inicio de la grabación', timeout=self.START_TIMEOUT)
+            self._start_deadline = 0.0
+            result = self.settled_anchor(anchor)
+            self.stop_pending = False
+            return result
+        except Exception:
+            if self.owned:
+                try:
+                    self.stop()
+                except Exception:
+                    # A reconnect or the live-socket monitor will retry.
+                    pass
             raise
 
     def pause(self):
-        if not self.owned:
+        if not self.owned or self.stop_pending:
             return
-        if not self.anchor()['paused']:
+        status = self.request('GetRecordStatus')
+        if not self._reconcile_owned(status):
+            raise ValueError('OBS cambió de grabación antes de la pausa')
+        if not status.get('outputPaused'):
             self.request('PauseRecord')
-        return self.wait_state(True, True, 'OBS no confirmó la pausa; revisa el modo de salida')
+        anchor = self.wait_state(True, True, 'OBS no confirmó la pausa; revisa el modo de salida')
+        self._paused_duration = self.last_record_status['outputDuration']
+        return anchor
 
     def resume(self):
-        if not self.owned:
+        if not self.owned or self.stop_pending:
             return None
-        if self.anchor()['paused']:
+        status = self.request('GetRecordStatus')
+        if not self._reconcile_owned(status):
+            raise ValueError('OBS cambió de grabación antes de reanudar')
+        self._paused_duration = None
+        if status.get('outputPaused'):
             self.request('ResumeRecord')
         return self.settled_anchor(self.wait_state(True, False, 'OBS no confirmó la reanudación'))
 
     def stop(self):
         if not self.owned:
             return None
+        # Always check ownership immediately before STOP, also on a healthy socket.
+        self.stop_pending = True
+        if not self._reconcile_owned(self.request('GetRecordStatus')):
+            # StartRecord may be queued in the OBS frontend. Until its normal
+            # transition timeout expires, keep polling even after an idle reply.
+            return None
+        self._start_deadline = 0.0
         response = self.request('StopRecord')
         self.wait_state(False, message='OBS no confirmó la finalización del archivo', timeout=15.0)
         self.owned = False
+        self.stop_pending = False
+        self._owned_duration = 0
         self.external_recording = False
         self.external_paused = False
         return response.get('outputPath')
