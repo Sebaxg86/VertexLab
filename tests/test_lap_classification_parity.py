@@ -508,6 +508,53 @@ class LapClassificationParityTests(unittest.TestCase):
         self.assertFalse(out[0]['recordEligible'])
         self.assertTrue(out[1]['recordEligible'])
 
+    def test_38_stale_identical_time_without_lap_completed_increment_rejected(self):
+        # Exact P0.1 reproducer: 5741.1m, 60Hz, 125.050s, LapLastLapTime=125.000, LapCompleted=4 -> 4, window=3.6s
+        l1 = _make_lap(5, 0.0, 125.050, track_len=5741.1, dt=1.0 / 60.0,
+                       last_time=125.000, last_time_raw=125.000, lap_completed=4)
+        l2 = _make_lap(6, 125.050 + 1.0 / 60.0, 3.6, track_len=5741.1, dt=1.0 / 60.0,
+                       pct_start=0.001, pct_end=0.03,
+                       last_time=125.000, last_time_raw=125.000, lap_completed=4)
+        rows = l1 + l2
+        out = self.assertParity(rows)
+        self.assertIsNone(out[0]['officialTime'])
+        self.assertEqual(out[0]['timingSource'], 'estimated')
+        self.assertFalse(out[0]['recordEligible'])
+        self.assertFalse(out[0]['invalid'])
+        self.assertEqual(out[0]['invalidReason'], 'no_official_time')
+        # Verify IBT _attach_official_lap_times also rejects stale baseline when LapCompleted does not increment.
+        ibt_rows = [dict(r) for r in rows]
+        _attach_official_lap_times(ibt_rows)
+        l1_end = max((r for r in ibt_rows if r['lap'] == 5), key=lambda r: r['t'])
+        self.assertIsNone(l1_end.get('officialLapTime'))
+
+    def test_39_unchanged_baseline_for_2_3_5_10s_rejected_with_or_without_lap_completed(self):
+        for window_s in (2.0, 3.0, 5.0, 10.0):
+            for has_lc in (True, False):
+                with self.subTest(window_s=window_s, has_lc=has_lc):
+                    lc = 4 if has_lc else None
+                    l1 = _make_lap(5, 0.0, 125.02, dt=0.25, last_time=125.00,
+                                   last_time_raw=(125.00 if has_lc else None), lap_completed=lc)
+                    l2 = _make_lap(6, 125.27, window_s, dt=0.25, pct_start=0.001, pct_end=0.05,
+                                   last_time=125.00, last_time_raw=(125.00 if has_lc else None), lap_completed=lc)
+                    # Also stamp an embedded officialLapTime copying the stale baseline to prove it cannot leak back.
+                    l1[-1]['officialLapTime'] = 125.00
+                    out = self.assertParity(l1 + l2)
+                    self.assertIsNone(out[0]['officialTime'])
+                    self.assertEqual(out[0]['timingSource'], 'estimated')
+                    self.assertFalse(out[0]['recordEligible'])
+                    self.assertFalse(out[0]['invalid'])
+                    self.assertEqual(out[0]['invalidReason'], 'no_official_time')
+
+    def test_40_embedded_official_rejected_when_lap_completed_does_not_increment(self):
+        l1 = _make_lap(5, 0.0, 125.0, dt=0.25, official=125.02, lap_completed=4)
+        l2 = _make_lap(6, 125.25, 3.0, dt=0.25, pct_start=0.001, pct_end=0.03, lap_completed=4)
+        out = self.assertParity(l1 + l2)
+        self.assertIsNone(out[0]['officialTime'])
+        self.assertEqual(out[0]['timingSource'], 'estimated')
+        self.assertFalse(out[0]['recordEligible'])
+        self.assertFalse(out[0]['invalid'])
+
 
 if __name__ == '__main__':
     unittest.main()

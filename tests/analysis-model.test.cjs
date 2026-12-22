@@ -142,3 +142,15 @@ test('sessions with zero eligible laps produce empty fastestLapIds and null delt
  const summary=lapSummary(laps);
  assert.ok(summary.every(r=>r.best===false&&r.delta===null&&r.recordEligible===false));
 });
+
+test('serverUnverified laps cannot become fastest or receive competitive deltas',()=>{
+ const {isCompetitiveLap,fastestLapIds,lapSummary}=require('../public/analysis-model.js');
+ const laps=[
+  {id:0,number:0,partial:false,outlap:false,invalid:false,recordEligible:true,serverUnverified:true,officialTime:131.962,rows:[{t:0,lapTime:0},{t:131.962,lapTime:131.962}]},
+  {id:1,number:1,partial:false,outlap:false,invalid:false,recordEligible:true,serverUnverified:true,officialTime:132.615,rows:[{t:131.962,lapTime:0},{t:264.577,lapTime:132.615}]},
+ ];
+ assert.equal(isCompetitiveLap(laps[0]),false);
+ assert.deepEqual(fastestLapIds(laps),[]);
+ const summary=lapSummary(laps);
+ assert.ok(summary.every(r=>r.best===false&&r.delta===null&&r.serverUnverified===true&&r.recordEligible===false));
+});

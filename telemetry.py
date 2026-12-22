@@ -252,6 +252,7 @@ def analyze(rows):
         base_raw = r_end.get('lapLastTimeRaw')
         base_raw_neg = _is_finite_num(base_raw) and base_raw < 0.0
         base_completed = r_end.get('lapCompleted')
+        base_completed_valid = isinstance(base_completed, int) and not isinstance(base_completed, bool)
 
         # Scan the full SDK publication window before accepting identical times or embedded fallbacks.
         pub_window_s = 3.0
@@ -264,17 +265,20 @@ def analyze(rows):
         baseline_cleared = False
         last_baseline_t = None
         last_cand_t = r_next['t']
+        saw_cand_completed = False
+        any_completed_inc = False
 
         for cand in nxt_rows:
             if cand['t'] > limit_t:
                 break
             last_cand_t = cand['t']
             cand_completed = cand.get('lapCompleted')
-            completed_inc = (
-                isinstance(base_completed, int) and not isinstance(base_completed, bool)
-                and isinstance(cand_completed, int) and not isinstance(cand_completed, bool)
-                and cand_completed > base_completed
-            )
+            cand_completed_valid = isinstance(cand_completed, int) and not isinstance(cand_completed, bool)
+            if cand_completed_valid:
+                saw_cand_completed = True
+            completed_inc = base_completed_valid and cand_completed_valid and cand_completed > base_completed
+            if completed_inc:
+                any_completed_inc = True
             raw_last = cand.get('lapLastTimeRaw')
             val = cand.get('lapLastTime')
             if _is_finite_num(raw_last) and raw_last < 0.0:
@@ -309,6 +313,7 @@ def analyze(rows):
         full_window_seen = (last_cand_t - r_next['t']) >= identical_min_window_s
         if (
             baseline is not None
+            and any_completed_inc
             and last_baseline_t is not None
             and full_window_seen
             and (last_baseline_t - r_next['t']) >= identical_min_window_s
@@ -316,13 +321,19 @@ def analyze(rows):
         ):
             return baseline, False
 
+        # Never let embedded officialLapTime reintroduce a stale baseline or unadvanced lap.
+        if base_completed_valid and saw_cand_completed and not any_completed_inc:
+            return None, False
+        if last_baseline_t is not None:
+            return None, False
+
         for r in reversed(lrows):
             val = r.get('officialLapTime')
             if _is_finite_num(val) and val > 0.0:
                 val_f = float(val)
                 if abs(val_f - measured_dur) > tol:
                     return None, False
-                if baseline is not None and abs(val_f - baseline) <= 1e-5 and not full_window_seen:
+                if baseline is not None and abs(val_f - baseline) <= 1e-5:
                     return None, False
                 return val_f, False
         return None, False

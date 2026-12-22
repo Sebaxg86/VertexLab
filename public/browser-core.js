@@ -164,6 +164,7 @@
         const baseRaw=rEnd.lapLastTimeRaw;
         const baseRawNeg=isFin(baseRaw)&&baseRaw<0;
         const baseCompleted=rEnd.lapCompleted;
+        const baseCompletedValid=Number.isInteger(baseCompleted);
 
         // Scan the full SDK publication window before accepting identical times or embedded fallbacks.
         const pubWindowS=3;
@@ -176,11 +177,16 @@
         let baselineCleared=false;
         let lastBaselineT=null;
         let lastCandT=rNext.t;
+        let sawCandCompleted=false;
+        let anyCompletedInc=false;
 
         for(const cand of nxtRows){
           if(cand.t>limitT)break;
           lastCandT=cand.t;
-          const completedInc=Number.isInteger(baseCompleted)&&Number.isInteger(cand.lapCompleted)&&cand.lapCompleted>baseCompleted;
+          const candCompletedValid=Number.isInteger(cand.lapCompleted);
+          if(candCompletedValid)sawCandCompleted=true;
+          const completedInc=baseCompletedValid&&candCompletedValid&&cand.lapCompleted>baseCompleted;
+          if(completedInc)anyCompletedInc=true;
           const rawLast=cand.lapLastTimeRaw;
           const val=cand.lapLastTime;
           if(isFin(rawLast)&&rawLast<0){
@@ -207,15 +213,19 @@
         if(baselineCleared)return {official:null,sdkInvalidated:false};
 
         const fullWindowSeen=(lastCandT-rNext.t)>=identicalMinWindowS;
-        if(baseline!==null&&lastBaselineT!==null&&fullWindowSeen&&(lastBaselineT-rNext.t)>=identicalMinWindowS&&Math.abs(baseline-measuredDur)<=identicalTol){
+        if(baseline!==null&&anyCompletedInc&&lastBaselineT!==null&&fullWindowSeen&&(lastBaselineT-rNext.t)>=identicalMinWindowS&&Math.abs(baseline-measuredDur)<=identicalTol){
           return {official:baseline,sdkInvalidated:false};
         }
+
+        // Never let embedded officialLapTime reintroduce a stale baseline or unadvanced lap.
+        if(baseCompletedValid&&sawCandCompleted&&!anyCompletedInc)return {official:null,sdkInvalidated:false};
+        if(lastBaselineT!==null)return {official:null,sdkInvalidated:false};
 
         for(let j=lrows.length-1;j>=0;j--){
           const val=lrows[j].officialLapTime;
           if(isFin(val)&&val>0){
             if(Math.abs(val-measuredDur)>tol)return {official:null,sdkInvalidated:false};
-            if(baseline!==null&&Math.abs(val-baseline)<=1e-5&&!fullWindowSeen)return {official:null,sdkInvalidated:false};
+            if(baseline!==null&&Math.abs(val-baseline)<=1e-5)return {official:null,sdkInvalidated:false};
             return {official:val,sdkInvalidated:false};
           }
         }

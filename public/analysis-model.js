@@ -51,7 +51,7 @@
     return (lap?.rows||[]).reduce((max,row)=>Math.max(max,Number.isFinite(row.lapTime)?row.lapTime:0),0);
   }
   function isCompetitiveLap(lap,timeOverride){
-    if(!lap||lap.outlap||lap.partial||lap.invalid)return false;
+    if(!lap||lap.outlap||lap.partial||lap.invalid||lap.serverUnverified===true)return false;
     if(lap.recordEligible===false||lap.record_eligible===false)return false;
     const t=timeOverride!==undefined?timeOverride:lapTimeValue(lap);
     return Number.isFinite(t)&&t>0;
@@ -66,7 +66,7 @@
     const rows=laps.filter(lap=>lap?.rows?.length).map(lap=>{
       const time=lapTimeValue(lap);
       const recordEligible=isCompetitiveLap(lap,time);
-      return {id:lap.id,number:lap.number,partial:!!lap.partial,outlap:!!lap.outlap,invalid:!!lap.invalid,recordEligible,invalidReason:lap.invalidReason??lap.invalid_reason??null,timingSource:lap.timingSource??lap.timing_source??null,time};
+      return {id:lap.id,number:lap.number,partial:!!lap.partial,outlap:!!lap.outlap,invalid:!!lap.invalid,serverUnverified:lap.serverUnverified===true,recordEligible,invalidReason:lap.invalidReason??lap.invalid_reason??null,timingSource:lap.timingSource??lap.timing_source??null,time};
     });
     const eligibleTimes=rows.filter(row=>row.recordEligible&&Number.isFinite(row.time)&&row.time>0).map(row=>row.time);
     const best=eligibleTimes.length?Math.min(...eligibleTimes):null;

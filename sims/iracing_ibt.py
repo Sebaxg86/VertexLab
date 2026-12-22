@@ -310,6 +310,7 @@ def _attach_official_lap_times(rows):
         base_raw = r_end.get('lapLastTimeRaw')
         base_raw_neg = is_finite_number(base_raw) and base_raw < 0.0
         base_completed = r_end.get('lapCompleted')
+        base_completed_valid = isinstance(base_completed, int) and not isinstance(base_completed, bool)
         measured_dur = r_next['t'] - rows[s0]['t']
         if measured_dur <= 0:
             measured_dur = r_end['t'] - rows[s0]['t']
@@ -326,6 +327,7 @@ def _attach_official_lap_times(rows):
         baseline_cleared = False
         last_baseline_t = None
         last_cand_t = r_next['t']
+        any_completed_inc = False
 
         for j in range(s1, e1 + 1):
             cand = rows[j]
@@ -333,11 +335,10 @@ def _attach_official_lap_times(rows):
                 break
             last_cand_t = cand['t']
             cand_completed = cand.get('lapCompleted')
-            completed_inc = (
-                isinstance(base_completed, int) and not isinstance(base_completed, bool)
-                and isinstance(cand_completed, int) and not isinstance(cand_completed, bool)
-                and cand_completed > base_completed
-            )
+            cand_completed_valid = isinstance(cand_completed, int) and not isinstance(cand_completed, bool)
+            completed_inc = base_completed_valid and cand_completed_valid and cand_completed > base_completed
+            if completed_inc:
+                any_completed_inc = True
             raw_last = cand.get('lapLastTimeRaw')
             val = cand.get('lapLastTime')
             if is_finite_number(raw_last) and raw_last < 0.0:
@@ -371,6 +372,7 @@ def _attach_official_lap_times(rows):
         full_window_seen = (last_cand_t - r_next['t']) >= identical_min_window_s
         if (
             baseline_last is not None
+            and any_completed_inc
             and last_baseline_t is not None
             and full_window_seen
             and (last_baseline_t - r_next['t']) >= identical_min_window_s
