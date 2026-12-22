@@ -137,6 +137,26 @@ def _iso_utc(epoch_seconds):
     return datetime.now(timezone.utc).isoformat()
 
 
+def _round_ms(seconds):
+    return int(math.floor(float(seconds) * 1000.0 + 0.5))
+
+
+def _observed_lap_duration(lrows):
+    total = 0.0
+    prev_t = None
+    for r in lrows or ():
+        t = r.get('t')
+        if not (isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t)):
+            prev_t = None
+            continue
+        if prev_t is not None and not r.get('gap') and not r.get('breakBefore'):
+            dt = float(t) - prev_t
+            if dt > 0.0:
+                total += dt
+        prev_t = float(t)
+    return total
+
+
 def _extract_laps(rows):
     if not rows:
         return []
@@ -145,16 +165,10 @@ def _extract_laps(rows):
     for item in analyzed:
         official_sec = item.get('officialTime')
         if isinstance(official_sec, (int, float)) and not isinstance(official_sec, bool) and math.isfinite(official_sec) and official_sec > 0:
-            ms = int(round(official_sec * 1000))
+            ms = _round_ms(official_sec)
         else:
-            lrows = item.get('rows') or []
-            t_vals = [
-                r['t']
-                for r in lrows
-                if isinstance(r.get('t'), (int, float)) and not isinstance(r.get('t'), bool) and math.isfinite(r['t'])
-            ]
-            dur_sec = (max(t_vals) - min(t_vals)) if len(t_vals) >= 2 else 0.0
-            ms = int(round(dur_sec * 1000)) if dur_sec > 0 else 0
+            dur_sec = _observed_lap_duration(item.get('rows') or [])
+            ms = _round_ms(dur_sec) if dur_sec > 0 else 0
         if ms <= 0:
             continue
         num = item.get('number')
@@ -228,7 +242,7 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.23',
+        agent_version='0.3.24',
         heartbeat_interval=5.0,
         http_opener=None,
         on_heartbeat=None,

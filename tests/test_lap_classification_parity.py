@@ -555,6 +555,204 @@ class LapClassificationParityTests(unittest.TestCase):
         self.assertFalse(out[0]['recordEligible'])
         self.assertFalse(out[0]['invalid'])
 
+    def test_41_case_a_timestamp_reset_at_crossing_rejected(self):
+        # 20 Hz, lap 5, LapCompleted=4, last_time=125.000s, crosses to lap 6 at t=125.050s with timestamp=0
+        l1 = _make_lap(5, 0.0, 125.0, dt=0.05, track_len=5741.1,
+                       last_time=125.0, last_time_raw=125.0, lap_completed=4)
+        l2 = _make_lap(6, 125.05, 3.0, dt=0.05, track_len=5741.1, pct_start=0.001, pct_end=0.03,
+                       last_time=125.05, last_time_raw=125.05, lap_completed=5)
+        for idx, r in enumerate(l2):
+            r['timestamp'] = idx * 50  # reset to 0 while t continues
+        out = self.assertParity(l1 + l2)
+        self.assertIsNone(out[0]['officialTime'])
+        self.assertFalse(out[0]['recordEligible'])
+        self.assertEqual(out[0]['invalidReason'], 'unconfirmed_crossing')
+
+    def test_42_case_b_persistent_lap_completed_drop_rejected_and_normal_kept(self):
+        # Case B: LapCompleted drops 4 -> 0 and stays 0
+        l1 = _make_lap(5, 0.0, 125.0, dt=0.05, track_len=5741.1,
+                       last_time=125.0, last_time_raw=125.0, lap_completed=4)
+        l2_drop = _make_lap(6, 125.05, 3.0, dt=0.05, track_len=5741.1, pct_start=0.001, pct_end=0.03,
+                            last_time=125.05, last_time_raw=125.05, lap_completed=0)
+        out_drop = self.assertParity(l1 + l2_drop)
+        self.assertIsNone(out_drop[0]['officialTime'])
+        self.assertFalse(out_drop[0]['recordEligible'])
+        # IBT path must also reject Case B
+        ibt_drop = [dict(r) for r in (l1 + l2_drop)]
+        _attach_official_lap_times(ibt_drop)
+        l1_end = max((r for r in ibt_drop if r['lap'] == 5), key=lambda r: r['t'])
+        self.assertIsNone(l1_end.get('officialLapTime'))
+
+        # Normal 4 -> 5 keeps official time
+        l2_ok = _make_lap(6, 125.05, 3.0, dt=0.05, track_len=5741.1, pct_start=0.001, pct_end=0.03,
+                          last_time=125.05, last_time_raw=125.05, lap_completed=5)
+        out_ok = self.assertParity(l1 + l2_ok)
+        self.assertAlmostEqual(out_ok[0]['officialTime'], 125.05, places=4)
+        self.assertTrue(out_ok[0]['recordEligible'])
+
+        # Transient 1-tick dip 4 -> 0 -> 5 still accepts official time
+        l2_dip = [dict(r) for r in l2_ok]
+        l2_dip[0]['lapCompleted'] = 0
+        out_dip = self.assertParity(l1 + l2_dip)
+        self.assertAlmostEqual(out_dip[0]['officialTime'], 125.05, places=4)
+        self.assertTrue(out_dip[0]['recordEligible'])
+
+    def test_43_mid_window_discontinuity_breaks_publication_scan(self):
+        l1 = _make_lap(5, 0.0, 125.0, dt=0.1, track_len=5741.1,
+                       last_time=124.5, last_time_raw=124.5, lap_completed=4)
+        l2 = _make_lap(6, 125.1, 1.0, dt=0.1, track_len=5741.1, pct_start=0.001, pct_end=0.015,
+                       last_time=124.5, last_time_raw=124.5, lap_completed=4)
+        # After a tow/break inside l2 (still within the 3s window), a new official time appears; scan must stop before breakBefore.
+        l2_after = _make_lap(6, 126.5, 1.0, dt=0.1, track_len=5741.1, pct_start=0.02, pct_end=0.03,
+                             last_time=125.1, last_time_raw=125.1, lap_completed=5, break_first=True, x_base=500.0)
+        out = self.assertParity(l1 + l2 + l2_after)
+        self.assertIsNone(out[0]['officialTime'])
+        self.assertFalse(out[0]['recordEligible'])
+
+    def test_44_mid_track_start_end_and_sandwiched_valid_lap(self):
+        rows = (
+            _make_lap(1, 0.0, 60.0, pct_start=0.45, pct_end=0.999)
+            + _make_lap(2, 60.1, 128.0, pct_start=0.001, pct_end=0.999, last_time=128.05, last_time_raw=128.05, lap_completed=1)
+            + _make_lap(3, 188.2, 55.0, pct_start=0.001, pct_end=0.42, last_time=128.05, last_time_raw=128.05, lap_completed=2)
+        )
+        out = self.assertParity(rows)
+        self.assertTrue(out[0]['partial'] and not out[0]['recordEligible'])
+        self.assertFalse(out[1]['partial'])
+        self.assertTrue(out[1]['recordEligible'])
+        self.assertAlmostEqual(out[1]['officialTime'], 128.05, places=4)
+        self.assertTrue(out[2]['partial'] and not out[2]['recordEligible'])
+
+        # Test that starts and ends mid-track (single fragment)
+        mid_only = _make_lap(1, 0.0, 40.0, pct_start=0.25, pct_end=0.65)
+        out_mid = self.assertParity(mid_only)
+        self.assertTrue(out_mid[0]['partial'] and not out_mid[0]['recordEligible'])
+
+    def test_45_pit_approach_surface2_off_pit_road_vs_actual_pit_lane(self):
+        # Apron approach (trackSurface=2, onPitRoad=False) without official time -> NOT pit_road, stays no_official_time
+        l1 = _make_lap(1, 0.0, 140.0, dt=0.1, track_len=5741.1, pct_start=0.001, pct_end=0.999)
+        for r in l1:
+            if 0.929 <= r['lapDistPct'] <= 0.931:
+                r['trackSurface'] = 2
+                r['onPitRoad'] = False
+        l2 = _make_lap(2, 140.1, 3.0, dt=0.1, track_len=5741.1, pct_start=0.001, pct_end=0.03)
+        out_apron = self.assertParity(l1 + l2)
+        self.assertFalse(out_apron[0]['partial'])
+        self.assertEqual(out_apron[0]['invalidReason'], 'no_official_time')
+        self.assertFalse(out_apron[0]['recordEligible'])
+
+        # Real pit lane entry (onPitRoad=True) WITH official time -> MUST be excluded as pit_road
+        l1_pit = _make_lap(1, 0.0, 152.0, dt=0.1, track_len=5741.1, pct_start=0.001, pct_end=0.999, on_pit_end=True, surf_end=2)
+        l2_pit = _make_lap(2, 152.1, 3.0, dt=0.1, track_len=5741.1, pct_start=0.001, pct_end=0.03,
+                           last_time=152.311, last_time_raw=152.311, lap_completed=1, on_pit_start=True, surf_start=2)
+        out_pit = self.assertParity(l1_pit + l2_pit)
+        self.assertTrue(out_pit[0]['partial'])
+        self.assertFalse(out_pit[0]['recordEligible'])
+        self.assertEqual(out_pit[0]['invalidReason'], 'pit_road')
+        self.assertAlmostEqual(out_pit[0]['officialTime'], 152.311, places=3)
+
+    def test_46_final_lap_proximity_never_certifies_without_crossing(self):
+        # Closed circle returning within 20m of S/F at pct=0.999, but capture ends without crossing -> MUST be partial!
+        l1 = _make_lap(1, 0.0, 128.0, closed_circle=True, official=128.0, lap_completed=0)
+        l2 = _make_lap(2, 128.1, 127.8, closed_circle=True, pct_start=0.001, pct_end=0.999,
+                       last_time=128.0, last_time_raw=128.0, lap_completed=1)
+        out = self.assertParity(l1 + l2)
+        self.assertTrue(out[0]['recordEligible'])
+        self.assertTrue(out[1]['partial'])
+        self.assertFalse(out[1]['recordEligible'])
+        self.assertEqual(out[1]['invalidReason'], 'unconfirmed_crossing')
+
+        # Whereas if the driver crosses S/F and stops immediately after (even 1 sample), the closed lap IS certified.
+        l2_cross = _make_lap(2, 128.1, 128.0, closed_circle=True, pct_start=0.001, pct_end=0.999,
+                             last_time=128.0, last_time_raw=128.0, lap_completed=1)
+        l3_stop = _make_lap(3, 256.2, 0.5, dt=0.1, pct_start=0.0005, pct_end=0.001, speed=0.0,
+                            last_time=128.05, last_time_raw=128.05, lap_completed=2)
+        out_stop = self.assertParity(l1 + l2_cross + l3_stop)
+        self.assertTrue(out_stop[1]['recordEligible'])
+        self.assertAlmostEqual(out_stop[1]['officialTime'], 128.05, places=3)
+        self.assertTrue(out_stop[2]['partial'])
+
+    def test_47_center_hub_round_ms_and_gap_safe_duration(self):
+        import center_hub
+        self.assertEqual(center_hub._round_ms(125.0005), 125001)
+        self.assertEqual(center_hub._round_ms(145.5461), 145546)
+        # Gap inside rows must NOT add lost time
+        dur = center_hub._observed_lap_duration([
+            {'t': 0.0}, {'t': 1.0}, {'t': 50.0, 'gap': True}, {'t': 52.0}
+        ])
+        self.assertAlmostEqual(dur, 3.0, places=6)
+
+    def test_48_variant_a_persistent_drop_after_brief_increment_rejected(self):
+        # 20 Hz, lap 5 complete (0.0001 -> 0.9999, closed circle, t=0..125, LapCompleted=4, last=125.000)
+        # Lap 6 at 125.05 for 3.5s: first 2 ticks LapCompleted=5 with 125.000; tick 2 onward drops persistently to 0 and 125.050 appears
+        l5 = _make_lap(5, 0.0, 125.0, dt=0.05, track_len=5741.1, closed_circle=True,
+                       pct_start=0.0001, pct_end=0.9999,
+                       last_time=125.0, last_time_raw=125.0, lap_completed=4)
+        l6 = _make_lap(6, 125.05, 3.5, dt=0.05, track_len=5741.1,
+                       pct_start=0.0001, pct_end=0.03,
+                       last_time=125.0, last_time_raw=125.0, lap_completed=5)
+        for idx, r in enumerate(l6):
+            if idx >= 2:
+                r['lapCompleted'] = 0
+                r['lapLastTime'] = 125.05
+                r['lapLastTimeRaw'] = 125.05
+        out = self.assertParity(l5 + l6)
+        self.assertIsNone(out[0]['officialTime'])
+        self.assertFalse(out[0]['recordEligible'])
+        # IBT path must also reject Variant A
+        ibt_rows = [dict(r) for r in (l5 + l6)]
+        _attach_official_lap_times(ibt_rows)
+        l5_end = max((r for r in ibt_rows if r['lap'] == 5), key=lambda r: r['t'])
+        self.assertIsNone(l5_end.get('officialLapTime'))
+
+    def test_49_variant_b_midlap_drop_to_zero_then_0_to_1_rejected(self):
+        # 20 Hz, lap 5 starts at LapCompleted=4, drops mid-lap to 0 persistently, crosses 0 -> 1 with 125.050
+        l5 = _make_lap(5, 0.0, 125.0, dt=0.05, track_len=5741.1, closed_circle=True,
+                       pct_start=0.0001, pct_end=0.9999,
+                       last_time=125.0, last_time_raw=125.0, lap_completed=4)
+        mid = len(l5) // 2
+        for r in l5[mid:]:
+            r['lapCompleted'] = 0
+        l6 = _make_lap(6, 125.05, 3.5, dt=0.05, track_len=5741.1,
+                       pct_start=0.0001, pct_end=0.03,
+                       last_time=125.05, last_time_raw=125.05, lap_completed=1)
+        out = self.assertParity(l5 + l6)
+        self.assertIsNone(out[0]['officialTime'])
+        self.assertFalse(out[0]['recordEligible'])
+        # IBT path must also reject Variant B
+        ibt_rows = [dict(r) for r in (l5 + l6)]
+        _attach_official_lap_times(ibt_rows)
+        l5_end = max((r for r in ibt_rows if r['lap'] == 5), key=lambda r: r['t'])
+        self.assertIsNone(l5_end.get('officialLapTime'))
+
+    def test_50_already_confirmed_before_later_reset_and_midlap_transient_preserved(self):
+        # Case 1: ticks 0-1 already confirm LapCompleted=5 AND 125.050 BEFORE tick 2 drops persistently to 0
+        l5 = _make_lap(5, 0.0, 125.0, dt=0.05, track_len=5741.1, closed_circle=True,
+                       pct_start=0.0001, pct_end=0.9999,
+                       last_time=125.0, last_time_raw=125.0, lap_completed=4)
+        l6 = _make_lap(6, 125.05, 3.5, dt=0.05, track_len=5741.1,
+                       pct_start=0.0001, pct_end=0.03,
+                       last_time=125.05, last_time_raw=125.05, lap_completed=5)
+        for idx, r in enumerate(l6):
+            if idx >= 2:
+                r['lapCompleted'] = 0
+        out_conf = self.assertParity(l5 + l6)
+        self.assertAlmostEqual(out_conf[0]['officialTime'], 125.05, places=4)
+        self.assertTrue(out_conf[0]['recordEligible'])
+        ibt_conf = [dict(r) for r in (l5 + l6)]
+        _attach_official_lap_times(ibt_conf)
+        l5_end_c = max((r for r in ibt_conf if r['lap'] == 5), key=lambda r: r['t'])
+        self.assertAlmostEqual(l5_end_c.get('officialLapTime'), 125.05, places=4)
+
+        # Case 2: mid-lap 1-tick transient 4 -> 0 -> 4 still allows normal 4 -> 5 confirmation
+        l5_tr = [dict(r) for r in l5]
+        l5_tr[len(l5_tr) // 2]['lapCompleted'] = 0
+        l6_ok = _make_lap(6, 125.05, 3.5, dt=0.05, track_len=5741.1,
+                          pct_start=0.0001, pct_end=0.03,
+                          last_time=125.05, last_time_raw=125.05, lap_completed=5)
+        out_tr = self.assertParity(l5_tr + l6_ok)
+        self.assertAlmostEqual(out_tr[0]['officialTime'], 125.05, places=4)
+        self.assertTrue(out_tr[0]['recordEligible'])
+
 
 if __name__ == '__main__':
     unittest.main()

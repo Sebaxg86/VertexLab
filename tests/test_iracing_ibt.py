@@ -143,8 +143,9 @@ class IracingIbtTests(unittest.TestCase):
         laps = analyze(rows)
         self.assertEqual(len(laps), 3)
         self.assertTrue(laps[0]['partial'])   # Outlap from pit stall
-        self.assertFalse(laps[1]['partial'])  # Complete flying lap 1
-        self.assertFalse(laps[2]['partial'])  # Complete flying lap 2
+        self.assertFalse(laps[1]['partial'])  # Complete flying lap 1 (confirmed crossing into lap 2)
+        self.assertTrue(laps[2]['partial'])   # Stops at pct=0.995 without confirmed crossing into lap 3
+        self.assertEqual(laps[2]['invalidReason'], 'unconfirmed_crossing')
         expected_circumference = 2 * math.pi * 150.0
         self.assertGreater(laps[1]['rows'][-1]['d'], expected_circumference * 0.88)
 

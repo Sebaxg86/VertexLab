@@ -1,5 +1,6 @@
 (function(root){
-  function clock(seconds){const ms=Math.max(0,Math.round(seconds*1000));return `${Math.floor(ms/60000)}:${String(Math.floor(ms/1000)%60).padStart(2,'0')}.${String(ms%1000).padStart(3,'0')}`;}
+  function roundMs(seconds){return Number.isFinite(seconds)&&seconds>0?Math.floor(seconds*1000+0.5):0;}
+  function clock(seconds){const ms=roundMs(seconds);return `${Math.floor(ms/60000)}:${String(Math.floor(ms/1000)%60).padStart(2,'0')}.${String(ms%1000).padStart(3,'0')}`;}
   function bounds(lap){return {start:lap?.rows[0]?.t||0,end:lap?.rows.at(-1)?.t||0};}
   function sessionRows(laps){let offset=0;return laps.flatMap(lap=>{const rows=lap.rows.map(row=>({source:row,t:row.t,speed:row.speed,rpm:row.rpm,throttle:row.throttle,brake:row.brake,clutch:row.clutch,absActive:row.absActive,lapTime:row.lapTime,raceTime:row.raceTime,gap:row.gap,breakBefore:row.breakBefore,lapId:lap.id,lapDistance:row.d,d:offset+row.d}));offset+=lap.rows.at(-1)?.d||0;return rows;});}
   function instrumentSample(sample){return sample?.source?{...sample.source,t:sample.t,d:sample.d,lapId:sample.lapId,lapDistance:sample.lapDistance}:sample;}
@@ -45,32 +46,59 @@
     if(allMode||sourceLap?.id===referenceLap?.id)return measured;
     return lapStart(referenceLap)+measured-lapStart(sourceLap);
   }
+  function observedDuration(lap){
+    const rows=lap?.rows||[];
+    let total=0,prevT=null;
+    for(const row of rows){
+      const t=row?.t;
+      if(!Number.isFinite(t)){prevT=null;continue;}
+      if(prevT!==null&&!row.gap&&!row.breakBefore){
+        const dt=t-prevT;
+        if(dt>0)total+=dt;
+      }
+      prevT=t;
+    }
+    return total;
+  }
   function lapTimeValue(lap){
+    if(Number.isFinite(lap?.serverMilliseconds)&&lap.serverMilliseconds>0)return lap.serverMilliseconds/1000;
     if(Number.isFinite(lap?.officialTime)&&lap.officialTime>0)return lap.officialTime;
-    if(lap?.partial)return bounds(lap).end-bounds(lap).start;
+    if(lap?.partial||lap?.rows?.[0]?.sim==='iracing'||lap?.timingSource==='estimated'||lap?.timing_source==='estimated'){
+      const obs=observedDuration(lap);
+      if(obs>0)return obs;
+    }
     return (lap?.rows||[]).reduce((max,row)=>Math.max(max,Number.isFinite(row.lapTime)?row.lapTime:0),0);
+  }
+  function lapTimeMs(lap){
+    if(Number.isFinite(lap?.serverMilliseconds)&&lap.serverMilliseconds>0)return Math.round(lap.serverMilliseconds);
+    return roundMs(lapTimeValue(lap));
   }
   function isCompetitiveLap(lap,timeOverride){
     if(!lap||lap.outlap||lap.partial||lap.invalid||lap.serverUnverified===true)return false;
     if(lap.recordEligible===false||lap.record_eligible===false)return false;
-    const t=timeOverride!==undefined?timeOverride:lapTimeValue(lap);
-    return Number.isFinite(t)&&t>0;
+    const ms=timeOverride!==undefined?roundMs(timeOverride):lapTimeMs(lap);
+    return ms>0;
   }
   function fastestLapIds(laps){
-    const complete=laps.filter(lap=>lap?.rows?.length>1&&isCompetitiveLap(lap)).map(lap=>({id:lap.id,time:lapTimeValue(lap)})).filter(lap=>Number.isFinite(lap.time)&&lap.time>0);
+    const complete=laps.filter(lap=>lap?.rows?.length>1&&isCompetitiveLap(lap)).map(lap=>({id:lap.id,ms:lapTimeMs(lap)})).filter(lap=>lap.ms>0);
     if(!complete.length)return [];
-    const best=Math.min(...complete.map(lap=>lap.time));
-    return complete.filter(lap=>Math.abs(lap.time-best)<.0005).map(lap=>lap.id);
+    const bestMs=Math.min(...complete.map(lap=>lap.ms));
+    return complete.filter(lap=>lap.ms===bestMs).map(lap=>lap.id);
   }
   function lapSummary(laps){
     const rows=laps.filter(lap=>lap?.rows?.length).map(lap=>{
       const time=lapTimeValue(lap);
-      const recordEligible=isCompetitiveLap(lap,time);
-      return {id:lap.id,number:lap.number,partial:!!lap.partial,outlap:!!lap.outlap,invalid:!!lap.invalid,serverUnverified:lap.serverUnverified===true,recordEligible,invalidReason:lap.invalidReason??lap.invalid_reason??null,timingSource:lap.timingSource??lap.timing_source??null,time};
+      const timeMs=lapTimeMs(lap);
+      const recordEligible=isCompetitiveLap(lap)&&timeMs>0;
+      return {id:lap.id,number:lap.number,partial:!!lap.partial,outlap:!!lap.outlap,invalid:!!lap.invalid,serverUnverified:lap.serverUnverified===true,recordEligible,invalidReason:lap.invalidReason??lap.invalid_reason??null,timingSource:lap.timingSource??lap.timing_source??null,time,timeMs};
     });
-    const eligibleTimes=rows.filter(row=>row.recordEligible&&Number.isFinite(row.time)&&row.time>0).map(row=>row.time);
-    const best=eligibleTimes.length?Math.min(...eligibleTimes):null;
-    return rows.map(row=>({...row,best:best!==null&&row.recordEligible&&row.time>0&&Math.abs(row.time-best)<.0005,delta:best!==null&&row.recordEligible&&row.time>0?Math.max(0,row.time-best):null}));
+    const eligibleMs=rows.filter(row=>row.recordEligible&&row.timeMs>0).map(row=>row.timeMs);
+    const bestMs=eligibleMs.length?Math.min(...eligibleMs):null;
+    return rows.map(row=>{
+      const isBest=bestMs!==null&&row.recordEligible&&row.timeMs===bestMs;
+      const deltaMs=bestMs!==null&&row.recordEligible&&row.timeMs>0?Math.max(0,row.timeMs-bestMs):null;
+      return {...row,best:isBest,deltaMs,delta:deltaMs!==null?deltaMs/1000:null};
+    });
   }
   const timeSeriesCache=new WeakMap();
   function timeSeries(rows){
@@ -80,6 +108,6 @@
     timeSeriesCache.set(rows,series);return series;
   }
   function lapTimeline(laps,total){return laps.filter(lap=>lap.rows.length).map(lap=>{const b=bounds(lap);return {id:lap.id,number:lap.number,partial:!!lap.partial,start:Math.max(0,b.start),end:Math.min(total,b.end)};}).filter(lap=>lap.end>lap.start);}
-  root.RaceAnalysis={clock,bounds,sessionRows,instrumentSample,atDistance,lapStart,atElapsed,comparisonSeries,videoChoices,sampleAtTime,videoClock,lapTimeValue,isCompetitiveLap,fastestLapIds,lapSummary,timeSeries,lapTimeline};
+  root.RaceAnalysis={clock,roundMs,bounds,sessionRows,instrumentSample,atDistance,lapStart,atElapsed,comparisonSeries,videoChoices,sampleAtTime,videoClock,observedDuration,lapTimeValue,lapTimeMs,isCompetitiveLap,fastestLapIds,lapSummary,timeSeries,lapTimeline};
   if(typeof module!=='undefined')module.exports=root.RaceAnalysis;
 })(globalThis);

@@ -154,3 +154,81 @@ test('serverUnverified laps cannot become fastest or receive competitive deltas'
  const summary=lapSummary(laps);
  assert.ok(summary.every(r=>r.best===false&&r.delta===null&&r.serverUnverified===true&&r.recordEligible===false));
 });
+
+test('iRacing estimated durations match canonical observed interval and exclude gaps',()=>{
+ const {observedDuration,lapTimeValue,lapTimeMs,lapSummary}=require('../public/analysis-model.js');
+ const cases=[
+  {dur:145.5461,lt:145.5818,expectedMs:145546},
+  {dur:137.5160,lt:137.5353,expectedMs:137516},
+  {dur:140.0940,lt:140.1063,expectedMs:140094},
+  {dur:135.7810,lt:135.8008,expectedMs:135781},
+  {dur:141.6710,lt:141.7014,expectedMs:141671},
+  {dur:133.3440,lt:133.3793,expectedMs:133344},
+ ];
+ for(const c of cases){
+  const lap={id:1,number:1,partial:false,outlap:false,invalid:false,recordEligible:false,timingSource:'estimated',rows:[{sim:'iracing',t:10,lapTime:0},{sim:'iracing',t:10+c.dur,lapTime:c.lt}]};
+  assert.equal(lapTimeMs(lap),c.expectedMs);
+ }
+ // Canonical serverMilliseconds takes precedence while preserving estimated status
+ const srvLap={id:2,number:2,partial:false,outlap:false,invalid:false,recordEligible:false,timingSource:'estimated',serverMilliseconds:145546,rows:[{sim:'iracing',t:0,lapTime:0},{sim:'iracing',t:145.582,lapTime:145.582}]};
+ assert.equal(lapTimeValue(srvLap),145.546);
+ const s=lapSummary([srvLap])[0];
+ assert.equal(s.timingSource,'estimated');
+ assert.equal(s.recordEligible,false);
+ // Gap inside rows never adds dead time
+ const gapped={id:3,number:3,partial:true,rows:[{sim:'iracing',t:0},{sim:'iracing',t:1},{sim:'iracing',t:50,gap:true},{sim:'iracing',t:52}]};
+ assert.ok(Math.abs(observedDuration(gapped)-3)<1e-9);
+});
+
+test('fastestLapIds and lapSummary compare strictly by rounded integer milliseconds',()=>{
+ const {roundMs,fastestLapIds,lapSummary,lapTimeMs}=require('../public/analysis-model.js');
+ // Half-ms threshold parity with center_hub._round_ms
+ assert.equal(roundMs(125.00045),125000);
+ assert.equal(roundMs(125.00049),125000);
+ assert.equal(roundMs(125.0005),125001);
+ assert.equal(roundMs(125.00055),125001);
+
+ // Exact reported case: 125.00045 vs 125.00055 (125000 vs 125001 ms)
+ const a={id:1,number:1,partial:false,outlap:false,invalid:false,recordEligible:true,officialTime:125.00045,rows:[{t:0},{t:125.00045}]};
+ const b={id:2,number:2,partial:false,outlap:false,invalid:false,recordEligible:true,officialTime:125.00055,rows:[{t:125.00045},{t:250.001}]};
+ assert.equal(lapTimeMs(a),125000);
+ assert.equal(lapTimeMs(b),125001);
+ assert.deepEqual(fastestLapIds([a,b]),[1]);
+ const sumFwd=lapSummary([a,b]);
+ assert.equal(sumFwd[0].best,true);
+ assert.equal(sumFwd[0].deltaMs,0);
+ assert.equal(sumFwd[0].delta,0);
+ assert.equal(sumFwd[1].best,false);
+ assert.equal(sumFwd[1].deltaMs,1);
+ assert.equal(sumFwd[1].delta,0.001);
+
+ // Reverse order
+ assert.deepEqual(fastestLapIds([b,a]),[1]);
+ const sumRev=lapSummary([b,a]);
+ assert.equal(sumRev[0].best,false);
+ assert.equal(sumRev[0].deltaMs,1);
+ assert.equal(sumRev[1].best,true);
+ assert.equal(sumRev[1].deltaMs,0);
+
+ // True tie after rounding (both 125000 ms)
+ const t1={id:10,number:10,partial:false,outlap:false,invalid:false,recordEligible:true,officialTime:125.0001,rows:[{t:0},{t:125}]};
+ const t2={id:11,number:11,partial:false,outlap:false,invalid:false,recordEligible:true,officialTime:125.0004,rows:[{t:0},{t:125}]};
+ assert.deepEqual(fastestLapIds([t1,t2]),[10,11]);
+ assert.ok(lapSummary([t1,t2]).every(r=>r.best&&r.deltaMs===0&&r.delta===0));
+
+ // Invalid / zero / negative / NaN / Infinity times excluded
+ const bad=[
+  {id:20,number:20,partial:false,outlap:false,invalid:false,recordEligible:true,officialTime:0,rows:[{t:0},{t:0}]},
+  {id:21,number:21,partial:false,outlap:false,invalid:false,recordEligible:true,officialTime:-5,rows:[{t:0},{t:0}]},
+  {id:22,number:22,partial:false,outlap:false,invalid:false,recordEligible:true,officialTime:NaN,rows:[{t:0},{t:0}]},
+  {id:23,number:23,partial:false,outlap:false,invalid:false,recordEligible:true,officialTime:Infinity,rows:[{t:0},{t:0}]},
+ ];
+ assert.deepEqual(fastestLapIds(bad),[]);
+ assert.ok(lapSummary(bad).every(r=>!r.best&&r.delta===null&&r.deltaMs===null&&!r.recordEligible));
+
+ // serverMilliseconds takes priority over local float
+ const srvFast={id:30,number:30,partial:false,outlap:false,invalid:false,recordEligible:true,officialTime:125.002,serverMilliseconds:125000,rows:[{t:0},{t:125.002}]};
+ const srvSlow={id:31,number:31,partial:false,outlap:false,invalid:false,recordEligible:true,officialTime:125.0001,serverMilliseconds:125001,rows:[{t:0},{t:125.0001}]};
+ assert.deepEqual(fastestLapIds([srvFast,srvSlow]),[30]);
+ assert.equal(lapSummary([srvFast,srvSlow])[1].deltaMs,1);
+});

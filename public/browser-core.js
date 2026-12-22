@@ -8,6 +8,55 @@
     }
     return true;
   }
+  const isValidCompleted=v=>Number.isInteger(v)&&v>=0;
+  function isContinuousStep(prev,cur){
+    if(!prev||!cur||!sameIracingContext(prev,cur)||cur.breakBefore)return false;
+    if(!isFin(prev.t)||!isFin(cur.t))return false;
+    const dt=cur.t-prev.t;
+    if(dt<0||dt>1)return false;
+    if(isFin(prev.timestamp)&&isFin(cur.timestamp)&&cur.timestamp<prev.timestamp)return false;
+    if(isFin(prev.raceTime)&&isFin(cur.raceTime)&&(cur.raceTime+1e-3<prev.raceTime))return false;
+    if(Math.hypot(cur.x-prev.x,cur.z-prev.z)>100)return false;
+    return true;
+  }
+  function hasMidlapCompletedDrop(lrows){
+    let maxCompleted=null,lastCompleted=null;
+    for(const r of lrows){
+      if(isValidCompleted(r.lapCompleted)){
+        lastCompleted=r.lapCompleted;
+        if(maxCompleted===null||r.lapCompleted>maxCompleted)maxCompleted=r.lapCompleted;
+      }
+    }
+    return maxCompleted!==null&&lastCompleted<maxCompleted;
+  }
+  function preResetWindowEnd(rEnd,nxtRows,limitT){
+    let contEnd=0;
+    for(let idx=0;idx<nxtRows.length;idx++){
+      const cand=nxtRows[idx];
+      if(cand.t>limitT)break;
+      if(idx>0&&!isContinuousStep(nxtRows[idx-1],cand))break;
+      contEnd=idx+1;
+    }
+    const baseCompleted=rEnd?.lapCompleted;
+    if(!isValidCompleted(baseCompleted)||contEnd===0)return {effEnd:contEnd,contEnd};
+    const suffixMax=new Array(contEnd+1).fill(-1);
+    for(let k=contEnd-1;k>=0;k--){
+      const cc=nxtRows[k].lapCompleted;
+      suffixMax[k]=(isValidCompleted(cc)&&cc>suffixMax[k+1])?cc:suffixMax[k+1];
+    }
+    let hi=baseCompleted;
+    for(let k=0;k<contEnd;k++){
+      const cc=nxtRows[k].lapCompleted;
+      if(isValidCompleted(cc)){
+        if(cc<hi&&suffixMax[k+1]<hi)return {effEnd:k,contEnd};
+        if(cc>hi)hi=cc;
+      }
+    }
+    return {effEnd:contEnd,contEnd};
+  }
+  function isMidlapPit(r){
+    return r.onPitRoad===true||r.trackSurface===1||(r.trackSurface===2&&r.onPitRoad==null);
+  }
   function medianStep(rows){
     const dts=[],limit=Math.min(rows.length,21);
     for(let i=1;i<limit;i++){
@@ -53,11 +102,7 @@
       if(this.count===0)this.isIracing=raw.sim==='iracing';
       this.previousTime=raw.t;
       let lap=this.laps.at(-1),previous=lap?.rows.at(-1);
-      const step0=previous?Math.hypot(raw.x-previous.x,raw.z-previous.z):0;
-      const gap0=!!(previous&&(raw.breakBefore||raw.t-previous.t>1||step0>100));
-      const rtReset=!!(previous&&isFin(previous.raceTime)&&isFin(raw.raceTime)&&(raw.raceTime+1e-3<previous.raceTime));
-      const ctxChanged=!!(previous&&!sameIracingContext(previous,raw));
-      if(!lap||raw.lap!==lap.number||raw.timestamp<previous.timestamp||(this.isIracing&&(gap0||rtReset||ctxChanged))){
+      if(!lap||raw.lap!==lap.number||raw.timestamp<previous.timestamp||(this.isIracing&&!isContinuousStep(previous,raw))){
         lap={number:raw.lap,rows:[],partial:true,id:this.laps.length};this.laps.push(lap);previous=null;
       }
       const row={...raw};
@@ -68,15 +113,14 @@
     finish(){
       if(!this.count)throw Error('La sesión no contiene telemetría');
       if(this.isIracing&&this.laps.length){
-        const isPitOnly=item=>item.rows.length>0&&item.rows.every(r=>r.trackSurface===1||r.trackSurface===2||r.onPitRoad);
+        const isPitOnly=item=>item.rows.length>0&&item.rows.every(r=>r.onPitRoad===true||r.trackSurface===1||r.trackSurface===2)&&item.rows.some(r=>r.onPitRoad===true||r.trackSurface===1);
         const isParkedPitBox=item=>item.rows.length>0&&item.rows.every(r=>r.trackSurface===1)&&item.rows.at(-1).d<10;
         const merged=[];
         for(let i=0;i<this.laps.length;i++){
           const cur=this.laps[i];
           if(i+1<this.laps.length&&isPitOnly(cur)){
             const nxt=this.laps[i+1],cEnd=cur.rows.at(-1),nStart=nxt.rows[0];
-            const dt=nStart.t-cEnd.t,step=Math.hypot(nStart.x-cEnd.x,nStart.z-cEnd.z);
-            if(sameIracingContext(cEnd,nStart)&&nxt.number>=cur.number&&!nStart.breakBefore&&dt>=0&&dt<=1&&step<=100&&isFin(cEnd.lapDistPct)&&cEnd.lapDistPct>=0.90&&isFin(nStart.lapDistPct)&&nStart.lapDistPct<=0.05){
+            if(isContinuousStep(cEnd,nStart)&&nxt.number>=cur.number&&isFin(cEnd.lapDistPct)&&cEnd.lapDistPct>=0.90&&isFin(nStart.lapDistPct)&&nStart.lapDistPct<=0.05){
               const rebuilt=[];
               for(const src of cur.rows.concat(nxt.rows)){
                 const r={...src},p=rebuilt.at(-1);
@@ -100,11 +144,7 @@
           const prevLap=this.laps[i-1],curLap=this.laps[i];
           if(curLap.number>=prevLap.number)continue;
           const pEnd=prevLap.rows.at(-1),cStart=curLap.rows[0];
-          if(!sameIracingContext(pEnd,cStart))continue;
-          if(cStart.breakBefore||cStart.timestamp<pEnd.timestamp)continue;
-          const dt=cStart.t-pEnd.t,step=Math.hypot(cStart.x-pEnd.x,cStart.z-pEnd.z);
-          const rtReset=isFin(pEnd.raceTime)&&isFin(cStart.raceTime)&&(cStart.raceTime+1e-3<pEnd.raceTime);
-          if(!(dt>=0&&dt<=1&&step<=100&&!rtReset))continue;
+          if(!isContinuousStep(pEnd,cStart))continue;
           const wrapped=isFin(pEnd.lapDistPct)&&isFin(cStart.lapDistPct)&&pEnd.lapDistPct>=0.85&&cStart.lapDistPct<=0.15;
           if(!wrapped){
             for(const target of [prevLap,curLap]){
@@ -126,12 +166,10 @@
         if(curLap.lapRollback||nextLap.lapRollback)return false;
         if(nextLap.number!==curLap.number+1)return false;
         const rEnd=curLap.rows.at(-1),rNext=nextLap.rows[0];
-        if(!sameIracingContext(rEnd,rNext))return false;
-        if(rNext.breakBefore)return false;
-        if(isFin(rEnd.raceTime)&&isFin(rNext.raceTime)&&(rNext.raceTime+1e-3<rEnd.raceTime))return false;
-        const dt=rNext.t-rEnd.t,step=Math.hypot(rNext.x-rEnd.x,rNext.z-rEnd.z);
-        if(!(dt>=0&&dt<=1&&step<=100))return false;
+        if(!isContinuousStep(rEnd,rNext))return false;
         if(isFin(rEnd.lapDistPct)&&isFin(rNext.lapDistPct)&&!(rEnd.lapDistPct>=0.85&&rNext.lapDistPct<=0.15))return false;
+        if(hasMidlapCompletedDrop(curLap.rows))return false;
+        if(preResetWindowEnd(rEnd,nextLap.rows,rNext.t+3).effEnd===0)return false;
         return true;
       };
 
@@ -164,7 +202,7 @@
         const baseRaw=rEnd.lapLastTimeRaw;
         const baseRawNeg=isFin(baseRaw)&&baseRaw<0;
         const baseCompleted=rEnd.lapCompleted;
-        const baseCompletedValid=Number.isInteger(baseCompleted);
+        const baseCompletedValid=isValidCompleted(baseCompleted);
 
         // Scan the full SDK publication window before accepting identical times or embedded fallbacks.
         const pubWindowS=3;
@@ -179,12 +217,16 @@
         let lastCandT=rNext.t;
         let sawCandCompleted=false;
         let anyCompletedInc=false;
+        let lastValidCompleted=null;
 
-        for(const cand of nxtRows){
-          if(cand.t>limitT)break;
+        const {effEnd,contEnd}=preResetWindowEnd(rEnd,nxtRows,limitT);
+        if(effEnd===0)return {official:null,sdkInvalidated:false};
+
+        for(let cIdx=0;cIdx<effEnd;cIdx++){
+          const cand=nxtRows[cIdx];
           lastCandT=cand.t;
-          const candCompletedValid=Number.isInteger(cand.lapCompleted);
-          if(candCompletedValid)sawCandCompleted=true;
+          const candCompletedValid=isValidCompleted(cand.lapCompleted);
+          if(candCompletedValid){sawCandCompleted=true;lastValidCompleted=cand.lapCompleted;}
           const completedInc=baseCompletedValid&&candCompletedValid&&cand.lapCompleted>baseCompleted;
           if(completedInc)anyCompletedInc=true;
           const rawLast=cand.lapLastTimeRaw;
@@ -207,6 +249,7 @@
         }
 
         if(invalidatedAfterChange||(changedVal===null&&negConfirmed))return {official:null,sdkInvalidated:true};
+        if(baseCompletedValid&&lastValidCompleted!==null&&lastValidCompleted<baseCompleted&&!anyCompletedInc)return {official:null,sdkInvalidated:false};
         if(changedVal!==null){
           return Math.abs(changedVal-measuredDur)<=tol?{official:changedVal,sdkInvalidated:false}:{official:null,sdkInvalidated:false};
         }
@@ -217,7 +260,8 @@
           return {official:baseline,sdkInvalidated:false};
         }
 
-        // Never let embedded officialLapTime reintroduce a stale baseline or unadvanced lap.
+        // Never let embedded officialLapTime reintroduce a stale baseline, unadvanced lap, or post-reset sample.
+        if(effEnd<contEnd)return {official:null,sdkInvalidated:false};
         if(baseCompletedValid&&sawCandCompleted&&!anyCompletedInc)return {official:null,sdkInvalidated:false};
         if(lastBaselineT!==null)return {official:null,sdkInvalidated:false};
 
@@ -272,9 +316,9 @@
         const lap=this.laps[index],lrows=lap.rows,r0=lrows[0],r1=lrows.at(-1);
         const dtStep=medianStep(lrows),pctStep=medianPctStep(lrows);
         const isRollback=!!lap.lapRollback;
-        const isOutlap=!!(lap.outlap||r0.trackSurface===1||r0.trackSurface===2||r0.onPitRoad);
+        const isOutlap=!!(lap.outlap||r0.onPitRoad===true||r0.trackSurface===1||(r0.trackSurface===2&&r0.onPitRoad!==false));
         if(isOutlap)lap.outlap=true;
-        const pitRoad=lrows.slice(1).some(r=>r.onPitRoad||r.trackSurface===1||r.trackSurface===2);
+        const pitRoad=lrows.slice(1).some(isMidlapPit);
         const hasGap=lrows.length<2||lrows.some(r=>r.gap);
 
         const lt0=r0.lapTime;
@@ -327,16 +371,12 @@
             }else crossingOk=true;
           }
           if(index===0&&!(isFin(lt0)&&lt0>=0&&lt0<=Math.max(1.5,3*dtStep)&&maxLt>0))crossingOk=false;
-        }else if(isFin(lt0)&&lt0>=0&&lt0<=Math.max(1.5,3*dtStep)&&maxLt>0){
-          const lineRow=index>0?r0:(lrows.find(r=>isFin(r.lapTime)&&r.lapTime>0)||r0);
-          const closeDist=Math.hypot(r1.x-lineRow.x,r1.z-lineRow.z);
-          const lapD=r1.d;
-          let refD=0;
-          for(let j=0;j<this.laps.length-1;j++){const pr=this.laps[j].rows;if(pr.length>1&&pr.at(-1).d>100)refD=pr.at(-1).d;}
-          if(refD>0)crossingOk=closeDist<=60&&lapD>=refD*.85;
-          else crossingOk=lapD>=200&&maxLt>=10&&closeDist<=60;
+        }else{
+          // Never certify a final iRacing lap without a confirmed subsequent crossing and SDK publication.
+          crossingOk=false;
         }
 
+        if(hasMidlapCompletedDrop(lrows))crossingOk=false;
         const invalid=isRollback||clockMismatch||sdkInvalidated;
         const partial=isRollback||invalid||isOutlap||pitRoad||hasGap||!startOk||!endOk||!crossingOk;
         const timingSource=official!==null?'official':'estimated';

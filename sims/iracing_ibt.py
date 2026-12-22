@@ -219,6 +219,74 @@ def _same_iracing_context(a, b):
     return True
 
 
+def _is_valid_completed(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_continuous_step(prev, cur):
+    if not prev or not cur:
+        return False
+    if not _same_iracing_context(prev, cur):
+        return False
+    if cur.get('breakBefore'):
+        return False
+    pt, ct = prev.get('t'), cur.get('t')
+    if not (is_finite_number(pt) and is_finite_number(ct)):
+        return False
+    dt = ct - pt
+    if dt < 0.0 or dt > 1.0:
+        return False
+    pts, cts = prev.get('timestamp'), cur.get('timestamp')
+    if is_finite_number(pts) and is_finite_number(cts) and cts < pts:
+        return False
+    prt, crt = prev.get('raceTime'), cur.get('raceTime')
+    if is_finite_number(prt) and is_finite_number(crt) and (crt + 1e-3 < prt):
+        return False
+    if math.hypot(cur['x'] - prev['x'], cur['z'] - prev['z']) > 100.0:
+        return False
+    return True
+
+
+def _has_midlap_completed_drop(rows, start_idx, end_idx):
+    max_completed = None
+    last_completed = None
+    for i in range(start_idx, end_idx + 1):
+        cc = rows[i].get('lapCompleted')
+        if _is_valid_completed(cc):
+            last_completed = cc
+            if max_completed is None or cc > max_completed:
+                max_completed = cc
+    return max_completed is not None and last_completed < max_completed
+
+
+def _pre_reset_window_end(r_end, rows, start_idx, end_idx, limit_t):
+    cont_end = start_idx
+    for j in range(start_idx, end_idx + 1):
+        cand = rows[j]
+        if cand['t'] > limit_t:
+            break
+        if j > start_idx and not _is_continuous_step(rows[j - 1], cand):
+            break
+        cont_end = j + 1
+    base_completed = r_end.get('lapCompleted')
+    if not _is_valid_completed(base_completed) or cont_end == start_idx:
+        return cont_end, cont_end
+    length = cont_end - start_idx
+    suffix_max = [-1] * (length + 1)
+    for k in range(length - 1, -1, -1):
+        cc = rows[start_idx + k].get('lapCompleted')
+        suffix_max[k] = cc if (_is_valid_completed(cc) and cc > suffix_max[k + 1]) else suffix_max[k + 1]
+    hi = base_completed
+    for k in range(length):
+        cc = rows[start_idx + k].get('lapCompleted')
+        if _is_valid_completed(cc):
+            if cc < hi and suffix_max[k + 1] < hi:
+                return start_idx + k, cont_end
+            if cc > hi:
+                hi = cc
+    return cont_end, cont_end
+
+
 def _median_step(rows, start_idx, end_idx):
     dts = []
     limit = min(end_idx, start_idx + 20)
@@ -242,18 +310,7 @@ def _attach_official_lap_times(rows):
     start = 0
     for i in range(1, len(rows)):
         prev, cur = rows[i - 1], rows[i]
-        step = math.hypot(cur['x'] - prev['x'], cur['z'] - prev['z'])
-        prev_rt, cur_rt = prev.get('raceTime'), cur.get('raceTime')
-        rt_reset = is_finite_number(prev_rt) and is_finite_number(cur_rt) and (cur_rt + 1e-3 < prev_rt)
-        split = (
-            cur['lap'] != prev['lap']
-            or cur['timestamp'] < prev['timestamp']
-            or cur.get('breakBefore')
-            or cur['t'] - prev['t'] > 1.0
-            or step > 100.0
-            or rt_reset
-            or not _same_iracing_context(prev, cur)
-        )
+        split = cur['lap'] != prev['lap'] or not _is_continuous_step(prev, cur)
         if split:
             runs.append((start, i - 1))
             start = i
@@ -267,15 +324,7 @@ def _attach_official_lap_times(rows):
         p_end, c_start = rows[pe0], rows[cs0]
         if c_start['lap'] >= p_end['lap']:
             continue
-        if not _same_iracing_context(p_end, c_start):
-            continue
-        if c_start.get('breakBefore') or c_start['timestamp'] < p_end['timestamp']:
-            continue
-        dt = c_start['t'] - p_end['t']
-        step = math.hypot(c_start['x'] - p_end['x'], c_start['z'] - p_end['z'])
-        p_rt, c_rt = p_end.get('raceTime'), c_start.get('raceTime')
-        rt_reset = is_finite_number(p_rt) and is_finite_number(c_rt) and (c_rt + 1e-3 < p_rt)
-        if not (0.0 <= dt <= 1.0 and step <= 100.0 and not rt_reset):
+        if not _is_continuous_step(p_end, c_start):
             continue
         p_pct, c_pct = p_end.get('lapDistPct'), c_start.get('lapDistPct')
         wrapped = (
@@ -292,14 +341,11 @@ def _attach_official_lap_times(rows):
         s0, e0 = runs[idx]
         s1, e1 = runs[idx + 1]
         r_end, r_next = rows[e0], rows[s1]
-        if not _same_iracing_context(r_end, r_next):
-            continue
-        step = math.hypot(r_next['x'] - r_end['x'], r_next['z'] - r_end['z'])
-        p_rt, n_rt = r_end.get('raceTime'), r_next.get('raceTime')
-        rt_reset = is_finite_number(p_rt) and is_finite_number(n_rt) and (n_rt + 1e-3 < p_rt)
-        if r_next.get('breakBefore') or not (0.0 <= r_next['t'] - r_end['t'] <= 1.0) or step > 100.0 or rt_reset:
+        if not _is_continuous_step(r_end, r_next):
             continue
         if r_next['lap'] != r_end['lap'] + 1:
+            continue
+        if _has_midlap_completed_drop(rows, s0, e0):
             continue
         p_pct, n_pct = r_end.get('lapDistPct'), r_next.get('lapDistPct')
         if is_finite_number(p_pct) and is_finite_number(n_pct) and not (p_pct >= 0.85 and n_pct <= 0.15):
@@ -310,7 +356,7 @@ def _attach_official_lap_times(rows):
         base_raw = r_end.get('lapLastTimeRaw')
         base_raw_neg = is_finite_number(base_raw) and base_raw < 0.0
         base_completed = r_end.get('lapCompleted')
-        base_completed_valid = isinstance(base_completed, int) and not isinstance(base_completed, bool)
+        base_completed_valid = _is_valid_completed(base_completed)
         measured_dur = r_next['t'] - rows[s0]['t']
         if measured_dur <= 0:
             measured_dur = r_end['t'] - rows[s0]['t']
@@ -328,14 +374,19 @@ def _attach_official_lap_times(rows):
         last_baseline_t = None
         last_cand_t = r_next['t']
         any_completed_inc = False
+        last_valid_completed = None
 
-        for j in range(s1, e1 + 1):
+        eff_end, _ = _pre_reset_window_end(r_end, rows, s1, e1, t_limit)
+        if eff_end == s1:
+            continue
+
+        for j in range(s1, eff_end):
             cand = rows[j]
-            if cand['t'] > t_limit:
-                break
             last_cand_t = cand['t']
             cand_completed = cand.get('lapCompleted')
-            cand_completed_valid = isinstance(cand_completed, int) and not isinstance(cand_completed, bool)
+            cand_completed_valid = _is_valid_completed(cand_completed)
+            if cand_completed_valid:
+                last_valid_completed = cand_completed
             completed_inc = base_completed_valid and cand_completed_valid and cand_completed > base_completed
             if completed_inc:
                 any_completed_inc = True
@@ -362,6 +413,8 @@ def _attach_official_lap_times(rows):
                     baseline_cleared = True
 
         if invalidated_after_change or (changed_val is None and neg_confirmed):
+            continue
+        if base_completed_valid and last_valid_completed is not None and last_valid_completed < base_completed and not any_completed_inc:
             continue
         if changed_val is not None:
             if abs(changed_val - measured_dur) <= tol:

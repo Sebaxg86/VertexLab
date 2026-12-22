@@ -46,7 +46,8 @@ function renderAnalysisMenu(){
     b.setAttribute('aria-pressed',String(!allMode&&selected.has(lap.id)));
     const name=document.createElement('span'),time=document.createElement('small');name.textContent=lapLabel(lap);
     const measured=RaceAnalysis.lapTimeValue(lap);
-    const tag=lap.invalid?' · inválida':lap.outlap?' · outlap':lap.partial?' · parcial':lap.serverUnverified?' · sin verificar':(lap.recordEligible===false||lap.record_eligible===false)?' · estimada':'';
+    const reason=lap.invalidReason??lap.invalid_reason??null;
+    const tag=lap.invalid?' · inválida':lap.outlap?' · outlap':reason==='pit_road'?' · pits':lap.partial?' · parcial':lap.serverUnverified?' · sin verificar':reason==='missing_eligibility'?' · pendiente de verificación':(lap.recordEligible===false||lap.record_eligible===false||lap.timingSource==='estimated'||lap.timing_source==='estimated')?' · estimada':'';
     time.textContent=RaceAnalysis.clock(measured)+tag;
     b.append(name,time);b.onclick=()=>selectAnalysisLap(lap.id);$('lap-tabs').append(b);
     if(fastest.has(lap.id)){
@@ -55,6 +56,7 @@ function renderAnalysisMenu(){
       b.setAttribute('aria-label',lapLabel(lap)+' · '+RaceAnalysis.clock(measured)+' · Vuelta más rápida');
     }
   }
+  if(typeof lapSummarySource!=='undefined')lapSummarySource=null;
   $('analysis-nav').hidden=!session;
 }
 function applyAnalysisSelection(resetTime=true){

@@ -412,7 +412,7 @@ function renderLapSummary(){
     const item=document.createElement('li');item.className='lap-summary-item';item.classList.toggle('is-best',row.best);
     const label=document.createElement('span');label.className='lap-summary-label';label.textContent=lapLabel(row);
     const time=document.createElement('strong');time.textContent=RaceAnalysis.clock(row.time);
-    const delta=document.createElement('small');delta.textContent=row.invalid?'Inválida':row.outlap?'Outlap':row.partial?'Parcial':row.serverUnverified?'Sin verificar':!row.recordEligible?'Estimada':row.best?'MEJOR VUELTA':row.delta===null?'Sin referencia':'+'+row.delta.toFixed(3)+' s';
+    const delta=document.createElement('small');delta.textContent=row.invalid?'Inválida':row.outlap?'Outlap':row.invalidReason==='pit_road'?'Pits':row.partial?'Parcial':row.serverUnverified?'Sin verificar':row.invalidReason==='missing_eligibility'?'Pendiente de verificación':(!row.recordEligible||row.timingSource==='estimated')?'Estimada':row.best?'MEJOR VUELTA':row.delta===null?'Sin referencia':'+'+row.delta.toFixed(3)+' s';
     item.append(label,time,delta);list.append(item);
   }
 }
