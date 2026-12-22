@@ -146,9 +146,10 @@
           return {official:null,sdkInvalidated:false};
         }
         const crossing=isValidCrossing(index);
+        if(!crossing)return {official:null,sdkInvalidated:false};
         const rEnd=lrows.at(-1);
-        const rNext=crossing?this.laps[index+1].rows[0]:null;
-        let measuredDur=rNext?(rNext.t-lrows[0].t):(rEnd.t-lrows[0].t);
+        const rNext=this.laps[index+1].rows[0];
+        let measuredDur=rNext.t-lrows[0].t;
         if(measuredDur<=0){
           let maxLt=0;for(const r of lrows)if(isFin(r.lapTime)&&r.lapTime>maxLt)maxLt=r.lapTime;
           measuredDur=maxLt;
@@ -156,40 +157,69 @@
         const dtStep=medianStep(lrows);
         const tol=Math.max(0.35,Math.min(1.5,4*Math.max(dtStep,1/60)+0.005*Math.max(measuredDur,0)));
         const identicalTol=Math.max(0.10,2.5*dtStep);
-        let sdkInvalidated=false;
+
+        const nxtRows=this.laps[index+1].rows;
+        const rawBaseline=rEnd.lapLastTime;
+        const baseline=(isFin(rawBaseline)&&rawBaseline>0)?rawBaseline:null;
+        const baseRaw=rEnd.lapLastTimeRaw;
+        const baseRawNeg=isFin(baseRaw)&&baseRaw<0;
+        const baseCompleted=rEnd.lapCompleted;
+
+        // Scan the full SDK publication window before accepting identical times or embedded fallbacks.
+        const pubWindowS=3;
+        const identicalMinWindowS=2;
+        const limitT=rNext.t+pubWindowS;
+
+        let changedVal=null;
+        let invalidatedAfterChange=false;
+        let negConfirmed=false;
+        let baselineCleared=false;
+        let lastBaselineT=null;
+        let lastCandT=rNext.t;
+
+        for(const cand of nxtRows){
+          if(cand.t>limitT)break;
+          lastCandT=cand.t;
+          const completedInc=Number.isInteger(baseCompleted)&&Number.isInteger(cand.lapCompleted)&&cand.lapCompleted>baseCompleted;
+          const rawLast=cand.lapLastTimeRaw;
+          const val=cand.lapLastTime;
+          if(isFin(rawLast)&&rawLast<0){
+            if(changedVal!==null){invalidatedAfterChange=true;changedVal=null;}
+            if(!baseRawNeg||completedInc||cand.t>=rNext.t+1.5)negConfirmed=true;
+          }else if(isFin(val)&&val>0){
+            if(baseline===null||Math.abs(val-baseline)>1e-5){
+              changedVal=val;
+              invalidatedAfterChange=false;
+              negConfirmed=false;
+              baselineCleared=false;
+            }else if(!baselineCleared&&!invalidatedAfterChange){
+              lastBaselineT=cand.t;
+            }
+          }else if(baseline!==null&&changedVal===null){
+            baselineCleared=true;
+          }
+        }
+
+        if(invalidatedAfterChange||(changedVal===null&&negConfirmed))return {official:null,sdkInvalidated:true};
+        if(changedVal!==null){
+          return Math.abs(changedVal-measuredDur)<=tol?{official:changedVal,sdkInvalidated:false}:{official:null,sdkInvalidated:false};
+        }
+        if(baselineCleared)return {official:null,sdkInvalidated:false};
+
+        const fullWindowSeen=(lastCandT-rNext.t)>=identicalMinWindowS;
+        if(baseline!==null&&lastBaselineT!==null&&fullWindowSeen&&(lastBaselineT-rNext.t)>=identicalMinWindowS&&Math.abs(baseline-measuredDur)<=identicalTol){
+          return {official:baseline,sdkInvalidated:false};
+        }
 
         for(let j=lrows.length-1;j>=0;j--){
           const val=lrows[j].officialLapTime;
           if(isFin(val)&&val>0){
-            if(Math.abs(val-measuredDur)<=tol)return {official:val,sdkInvalidated:false};
-            break;
+            if(Math.abs(val-measuredDur)>tol)return {official:null,sdkInvalidated:false};
+            if(baseline!==null&&Math.abs(val-baseline)<=1e-5&&!fullWindowSeen)return {official:null,sdkInvalidated:false};
+            return {official:val,sdkInvalidated:false};
           }
         }
-        if(crossing){
-          const nxtRows=this.laps[index+1].rows;
-          const baseline=rEnd.lapLastTime;
-          const baseCompleted=rEnd.lapCompleted;
-          const limitT=rNext.t+2;
-          for(const cand of nxtRows){
-            if(cand.t>limitT)break;
-            const completedInc=Number.isInteger(baseCompleted)&&Number.isInteger(cand.lapCompleted)&&cand.lapCompleted>baseCompleted;
-            const rawLast=cand.lapLastTimeRaw;
-            if(isFin(rawLast)&&rawLast<0&&(completedInc||cand.t>=rNext.t+0.4)){
-              sdkInvalidated=true;
-              break;
-            }
-            const val=cand.lapLastTime;
-            if(!(isFin(val)&&val>0))continue;
-            if(baseline==null||Math.abs(val-baseline)>1e-5){
-              if(Math.abs(val-measuredDur)<=tol)return {official:val,sdkInvalidated:false};
-              break;
-            }
-            if((completedInc||cand.t>=rNext.t+0.5)&&Math.abs(val-measuredDur)<=identicalTol){
-              return {official:val,sdkInvalidated:false};
-            }
-          }
-        }
-        return {official:null,sdkInvalidated};
+        return {official:null,sdkInvalidated:false};
       };
 
       const isCompleteNonIracing=index=>{
@@ -244,16 +274,18 @@
         const standingStart=(index===0&&startSpeedMs<(10/3.6)&&isFin(lt0)&&lt0>=0&&lt0<=1.5);
 
         let clockMismatch=false;
-        const rawLt0=r0.lapCurrentTimeRaw;
-        if(isFin(rawLt0)){
-          if(rawLt0<0){
-            if(!lrows.slice(1).some(r=>r.t<=r0.t+1&&isFin(r.lapCurrentTimeRaw)&&r.lapCurrentTimeRaw>=0))clockMismatch=true;
-          }else if(rawLt0>2){
-            if(!lrows.slice(1).some(r=>r.t<=r0.t+1&&isFin(r.lapCurrentTimeRaw)&&r.lapCurrentTimeRaw>=0&&r.lapCurrentTimeRaw<=2))clockMismatch=true;
+        if(!isOutlap){
+          const rawLt0=r0.lapCurrentTimeRaw;
+          if(isFin(rawLt0)){
+            if(rawLt0<0){
+              if(!lrows.slice(1).some(r=>r.t<=r0.t+1&&isFin(r.lapCurrentTimeRaw)&&r.lapCurrentTimeRaw>=0))clockMismatch=true;
+            }else if(rawLt0>2){
+              if(!lrows.slice(1).some(r=>r.t<=r0.t+1&&isFin(r.lapCurrentTimeRaw)&&r.lapCurrentTimeRaw>=0&&r.lapCurrentTimeRaw<=2))clockMismatch=true;
+            }
           }
+          if(isFin(lt0)&&!(lt0>=0&&lt0<=Math.max(1.5,3*dtStep)))clockMismatch=true;
+          if((!isFin(lt0)||maxLt<=0)&&official===null&&index===this.laps.length-1)clockMismatch=true;
         }
-        if(isFin(lt0)&&!(lt0>=0&&lt0<=Math.max(1.5,3*dtStep)))clockMismatch=true;
-        if((!isFin(lt0)||maxLt<=0)&&official===null&&index===this.laps.length-1)clockMismatch=true;
 
         const firstPct=r0.lapDistPct,lastPct=r1.lapDistPct;
         let startOk=true;

@@ -305,7 +305,10 @@ def _attach_official_lap_times(rows):
         if is_finite_number(p_pct) and is_finite_number(n_pct) and not (p_pct >= 0.85 and n_pct <= 0.15):
             continue
 
-        baseline_last = r_end.get('lapLastTime')
+        raw_baseline = r_end.get('lapLastTime')
+        baseline_last = float(raw_baseline) if (is_finite_number(raw_baseline) and raw_baseline > 0.0) else None
+        base_raw = r_end.get('lapLastTimeRaw')
+        base_raw_neg = is_finite_number(base_raw) and base_raw < 0.0
         base_completed = r_end.get('lapCompleted')
         measured_dur = r_next['t'] - rows[s0]['t']
         if measured_dur <= 0:
@@ -313,12 +316,22 @@ def _attach_official_lap_times(rows):
         dt_step = _median_step(rows, s0, e0)
         tol = max(0.35, min(1.5, 4.0 * max(dt_step, 1.0 / 60.0) + 0.005 * max(measured_dur, 0.0)))
         identical_tol = max(0.10, 2.5 * dt_step)
-        t_limit = r_next['t'] + 2.0
+        pub_window_s = 3.0
+        identical_min_window_s = 2.0
+        t_limit = r_next['t'] + pub_window_s
+
+        changed_val = None
+        invalidated_after_change = False
+        neg_confirmed = False
+        baseline_cleared = False
+        last_baseline_t = None
+        last_cand_t = r_next['t']
 
         for j in range(s1, e1 + 1):
             cand = rows[j]
             if cand['t'] > t_limit:
                 break
+            last_cand_t = cand['t']
             cand_completed = cand.get('lapCompleted')
             completed_inc = (
                 isinstance(base_completed, int) and not isinstance(base_completed, bool)
@@ -326,19 +339,44 @@ def _attach_official_lap_times(rows):
                 and cand_completed > base_completed
             )
             raw_last = cand.get('lapLastTimeRaw')
-            if is_finite_number(raw_last) and raw_last < 0.0 and (completed_inc or cand['t'] >= r_next['t'] + 0.4):
-                break
             val = cand.get('lapLastTime')
-            if not (is_finite_number(val) and val > 0):
-                continue
-            if baseline_last is None or abs(val - baseline_last) > 1e-5:
-                if abs(val - measured_dur) <= tol:
-                    r_end['officialLapTime'] = round(float(val), 6)
-                break
-            # Consecutive identical official lap times: require lapCompleted increment or settle delay + tight tolerance.
-            if (completed_inc or cand['t'] >= r_next['t'] + 0.5) and abs(val - measured_dur) <= identical_tol:
-                r_end['officialLapTime'] = round(float(val), 6)
-                break
+            if is_finite_number(raw_last) and raw_last < 0.0:
+                if changed_val is not None:
+                    invalidated_after_change = True
+                    changed_val = None
+                if (not base_raw_neg) or completed_inc or (cand['t'] >= r_next['t'] + 1.5):
+                    neg_confirmed = True
+            elif is_finite_number(val) and val > 0.0:
+                val_f = float(val)
+                if baseline_last is None or abs(val_f - baseline_last) > 1e-5:
+                    changed_val = val_f
+                    invalidated_after_change = False
+                    neg_confirmed = False
+                    baseline_cleared = False
+                else:
+                    if not baseline_cleared and not invalidated_after_change:
+                        last_baseline_t = cand['t']
+            else:
+                if baseline_last is not None and changed_val is None:
+                    baseline_cleared = True
+
+        if invalidated_after_change or (changed_val is None and neg_confirmed):
+            continue
+        if changed_val is not None:
+            if abs(changed_val - measured_dur) <= tol:
+                r_end['officialLapTime'] = round(changed_val, 6)
+            continue
+        if baseline_cleared:
+            continue
+        full_window_seen = (last_cand_t - r_next['t']) >= identical_min_window_s
+        if (
+            baseline_last is not None
+            and last_baseline_t is not None
+            and full_window_seen
+            and (last_baseline_t - r_next['t']) >= identical_min_window_s
+            and abs(baseline_last - measured_dur) <= identical_tol
+        ):
+            r_end['officialLapTime'] = round(baseline_last, 6)
     return rows
 
 

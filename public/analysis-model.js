@@ -50,15 +50,27 @@
     if(lap?.partial)return bounds(lap).end-bounds(lap).start;
     return (lap?.rows||[]).reduce((max,row)=>Math.max(max,Number.isFinite(row.lapTime)?row.lapTime:0),0);
   }
+  function isCompetitiveLap(lap,timeOverride){
+    if(!lap||lap.outlap||lap.partial||lap.invalid)return false;
+    if(lap.recordEligible===false||lap.record_eligible===false)return false;
+    const t=timeOverride!==undefined?timeOverride:lapTimeValue(lap);
+    return Number.isFinite(t)&&t>0;
+  }
   function fastestLapIds(laps){
-    const complete=laps.filter(lap=>!lap.partial&&!lap.outlap&&!lap.invalid&&lap.rows.length>1).map(lap=>({id:lap.id,time:lapTimeValue(lap)})).filter(lap=>lap.time>0);
+    const complete=laps.filter(lap=>lap?.rows?.length>1&&isCompetitiveLap(lap)).map(lap=>({id:lap.id,time:lapTimeValue(lap)})).filter(lap=>Number.isFinite(lap.time)&&lap.time>0);
+    if(!complete.length)return [];
     const best=Math.min(...complete.map(lap=>lap.time));
     return complete.filter(lap=>Math.abs(lap.time-best)<.0005).map(lap=>lap.id);
   }
   function lapSummary(laps){
-    const rows=laps.filter(lap=>lap.rows.length).map(lap=>({id:lap.id,number:lap.number,partial:!!lap.partial,outlap:!!lap.outlap,invalid:!!lap.invalid,recordEligible:lap.recordEligible!==false&&!lap.partial&&!lap.outlap&&!lap.invalid,invalidReason:lap.invalidReason||null,timingSource:lap.timingSource||null,time:lapTimeValue(lap)}));
-    const best=Math.min(...rows.filter(row=>!row.partial&&!row.outlap&&!row.invalid&&row.time>0).map(row=>row.time));
-    return rows.map(row=>({...row,best:!row.partial&&!row.outlap&&!row.invalid&&row.time>0&&Math.abs(row.time-best)<.0005,delta:!row.partial&&!row.outlap&&!row.invalid&&row.time>0&&Number.isFinite(best)?Math.max(0,row.time-best):null}));
+    const rows=laps.filter(lap=>lap?.rows?.length).map(lap=>{
+      const time=lapTimeValue(lap);
+      const recordEligible=isCompetitiveLap(lap,time);
+      return {id:lap.id,number:lap.number,partial:!!lap.partial,outlap:!!lap.outlap,invalid:!!lap.invalid,recordEligible,invalidReason:lap.invalidReason??lap.invalid_reason??null,timingSource:lap.timingSource??lap.timing_source??null,time};
+    });
+    const eligibleTimes=rows.filter(row=>row.recordEligible&&Number.isFinite(row.time)&&row.time>0).map(row=>row.time);
+    const best=eligibleTimes.length?Math.min(...eligibleTimes):null;
+    return rows.map(row=>({...row,best:best!==null&&row.recordEligible&&row.time>0&&Math.abs(row.time-best)<.0005,delta:best!==null&&row.recordEligible&&row.time>0?Math.max(0,row.time-best):null}));
   }
   const timeSeriesCache=new WeakMap();
   function timeSeries(rows){
@@ -68,6 +80,6 @@
     timeSeriesCache.set(rows,series);return series;
   }
   function lapTimeline(laps,total){return laps.filter(lap=>lap.rows.length).map(lap=>{const b=bounds(lap);return {id:lap.id,number:lap.number,partial:!!lap.partial,start:Math.max(0,b.start),end:Math.min(total,b.end)};}).filter(lap=>lap.end>lap.start);}
-  root.RaceAnalysis={clock,bounds,sessionRows,instrumentSample,atDistance,lapStart,atElapsed,comparisonSeries,videoChoices,sampleAtTime,videoClock,lapTimeValue,fastestLapIds,lapSummary,timeSeries,lapTimeline};
+  root.RaceAnalysis={clock,bounds,sessionRows,instrumentSample,atDistance,lapStart,atElapsed,comparisonSeries,videoChoices,sampleAtTime,videoClock,lapTimeValue,isCompetitiveLap,fastestLapIds,lapSummary,timeSeries,lapTimeline};
   if(typeof module!=='undefined')module.exports=root.RaceAnalysis;
 })(globalThis);

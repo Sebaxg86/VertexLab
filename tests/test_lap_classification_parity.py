@@ -412,6 +412,102 @@ class LapClassificationParityTests(unittest.TestCase):
                 aborted = self.assertParity(mk(0, 0) + mk(1, 3, False))
                 self.assertEqual([l['partial'] for l in aborted], [False, True])
 
+    def test_33_delayed_official_publication_all_latencies_and_ibt_parity(self):
+        for delay_ms in (250, 500, 750, 1000, 1500):
+            with self.subTest(delay_ms=delay_ms):
+                delay_s = delay_ms / 1000.0
+                lap1 = _make_lap(1, 0.0, 127.884, dt=0.25, last_time=135.169, last_time_raw=135.169, lap_completed=0)
+                lap2 = _make_lap(2, 127.884, 127.797, dt=0.25, last_time=127.884, last_time_raw=127.884, lap_completed=1)
+                lap3 = _make_lap(3, 255.681, 3.5, dt=0.05, pct_start=0.001, pct_end=0.025, lap_completed=2)
+                for r in lap3:
+                    dt_after = r['t'] - 255.681
+                    if dt_after < delay_s:
+                        r['lapLastTime'] = 127.884
+                        r['lapLastTimeRaw'] = 127.884
+                    else:
+                        r['lapLastTime'] = 127.813202
+                        r['lapLastTimeRaw'] = 127.813202
+                rows = lap1 + lap2 + lap3
+                out = self.assertParity(rows)
+                self.assertAlmostEqual(out[1]['officialTime'], 127.813202, places=5)
+                self.assertTrue(out[1]['recordEligible'])
+                # IBT _attach_official_lap_times must also pick the delayed updated time, never stale baseline.
+                ibt_rows = [dict(r) for r in rows]
+                _attach_official_lap_times(ibt_rows)
+                lap2_end = max((r for r in ibt_rows if r['lap'] == 2), key=lambda r: r['t'])
+                self.assertAlmostEqual(lap2_end.get('officialLapTime'), 127.813202, places=5)
+
+    def test_34_omar_and_spa_exact_delayed_publication_replay(self):
+        # Omar 0523b016 L3=127.884499 -> L4 real=127.813202 arriving at +0.750s
+        omar_l3 = _make_lap(3, 418.953, 127.860, dt=0.25, last_time=135.169495, lap_completed=2)
+        omar_l4 = _make_lap(4, 546.828, 127.797, dt=0.25, last_time=127.884499, lap_completed=3)
+        omar_l5 = _make_lap(5, 674.657, 3.0, dt=0.05, pct_start=0.0001, pct_end=0.02, lap_completed=4)
+        for r in omar_l5:
+            val = 127.884499 if (r['t'] - 674.657) < 0.75 else 127.813202
+            r['lapLastTime'] = val
+        omar_out = self.assertParity(omar_l3 + omar_l4 + omar_l5)
+        self.assertAlmostEqual(omar_out[1]['officialTime'], 127.813202, places=5)
+
+        # Spa a595b1dd L1=132.7379 -> L2 real=132.628601 arriving at +0.750s (no lapCompleted/raw fields)
+        spa_l1 = _make_lap(1, 136.094, 132.719, dt=0.25, track_len=7004.0)
+        spa_l2 = _make_lap(2, 268.828, 132.625, dt=0.25, track_len=7004.0, last_time=132.7379)
+        spa_l3 = _make_lap(3, 401.469, 3.0, dt=0.05, track_len=7004.0, pct_start=0.0001, pct_end=0.02)
+        for r in spa_l3:
+            r['lapLastTime'] = 132.7379 if (r['t'] - 401.469) < 0.75 else 132.628601
+        spa_out = self.assertParity(spa_l1 + spa_l2 + spa_l3)
+        self.assertAlmostEqual(spa_out[1]['officialTime'], 132.628601, places=5)
+
+    def test_35_stale_baseline_short_window_and_legacy_clear_rejected(self):
+        # Short next lap (0.8s) still showing previous lapLastTime -> must NOT accept stale baseline.
+        rows_short = (
+            _make_lap(1, 0.0, 128.0, dt=0.2, last_time=128.05, lap_completed=0)
+            + _make_lap(2, 128.2, 0.8, dt=0.2, pct_start=0.001, pct_end=0.01, last_time=128.05, lap_completed=1)
+        )
+        out_short = self.assertParity(rows_short)
+        self.assertIsNone(out_short[0]['officialTime'])
+        self.assertEqual(out_short[0]['timingSource'], 'estimated')
+        self.assertFalse(out_short[0]['recordEligible'])
+
+        # Legacy recording without raw fields where lapLastTime clears from positive -> absent at +0.562s (8cd5a0b1 L10).
+        l10 = _make_lap(10, 0.0, 133.344, dt=0.25, last_time=133.1008)
+        l11 = _make_lap(11, 133.36, 3.0, dt=0.05, pct_start=0.0001, pct_end=0.02)
+        for r in l11:
+            if (r['t'] - 133.36) < 0.562:
+                r['lapLastTime'] = 133.1008
+        out_clr = self.assertParity(l10 + l11)
+        self.assertIsNone(out_clr[0]['officialTime'])
+        self.assertFalse(out_clr[0]['recordEligible'])
+        self.assertEqual(out_clr[0]['invalidReason'], 'no_official_time')
+
+    def test_36_late_sdk_invalidation_overrides_embedded_official_time(self):
+        l1 = _make_lap(1, 0.0, 128.0, dt=0.2, official=128.02, last_time=129.5, last_time_raw=129.5, lap_completed=0)
+        l2 = _make_lap(2, 128.2, 3.0, dt=0.1, pct_start=0.001, pct_end=0.02, lap_completed=1)
+        for r in l2:
+            if (r['t'] - 128.2) < 0.8:
+                r['lapLastTime'] = 128.02
+                r['lapLastTimeRaw'] = 128.02
+            else:
+                r['lapLastTimeRaw'] = -1.0
+        out = self.assertParity(l1 + l2)
+        self.assertIsNone(out[0]['officialTime'])
+        self.assertTrue(out[0]['invalid'])
+        self.assertEqual(out[0]['invalidReason'], 'sdk_invalidated')
+        self.assertFalse(out[0]['recordEligible'])
+
+    def test_37_outlap_with_accumulated_pit_clock_is_not_invalid(self):
+        rows = (
+            _make_lap(6, 0.0, 28.672, pct_start=0.0443, pct_end=0.9945, lt_offset=724.8167, raw_lt_offset=724.8167, surf_start=1, on_pit_start=True)
+            + _make_lap(7, 29.0, 128.0, pct_start=0.001, pct_end=0.999, official=128.0)
+            + _make_lap(8, 157.5, 3.0, pct_start=0.001, pct_end=0.02)
+        )
+        out = self.assertParity(rows)
+        self.assertTrue(out[0]['outlap'])
+        self.assertTrue(out[0]['partial'])
+        self.assertFalse(out[0]['invalid'])
+        self.assertEqual(out[0]['invalidReason'], 'outlap')
+        self.assertFalse(out[0]['recordEligible'])
+        self.assertTrue(out[1]['recordEligible'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -46,7 +46,8 @@ function renderAnalysisMenu(){
     b.setAttribute('aria-pressed',String(!allMode&&selected.has(lap.id)));
     const name=document.createElement('span'),time=document.createElement('small');name.textContent=lapLabel(lap);
     const measured=RaceAnalysis.lapTimeValue(lap);
-    time.textContent=RaceAnalysis.clock(measured)+(lap.outlap?' · outlap':lap.partial?' · parcial':'');
+    const tag=lap.invalid?' · inválida':lap.outlap?' · outlap':lap.partial?' · parcial':(lap.recordEligible===false||lap.record_eligible===false)?' · estimada':'';
+    time.textContent=RaceAnalysis.clock(measured)+tag;
     b.append(name,time);b.onclick=()=>selectAnalysisLap(lap.id);$('lap-tabs').append(b);
     if(fastest.has(lap.id)){
       b.classList.add('fastest-lap');const badge=document.createElement('em');badge.className='fastest-badge';badge.innerHTML=RaceIcons.flag+'BEST';name.append(badge);

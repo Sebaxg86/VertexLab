@@ -104,3 +104,41 @@ test('officialTime overrides sampled lapTime for iRacing millisecond accuracy an
  assert.equal(summary[1].best,true);
  assert.equal(summary[1].time,175.885);
 });
+
+test('ineligible laps and rollback fragments never become best or skew deltas (Omar exact case)',()=>{
+ const {fastestLapIds,lapSummary,isCompetitiveLap}=require('../public/analysis-model.js');
+ const laps=[
+  {id:5,number:5,partial:false,outlap:false,invalid:false,recordEligible:true,officialTime:127.697,rows:[{t:0,lapTime:0},{t:127.697,lapTime:127.697}]},
+  {id:10,number:10,partial:true,outlap:false,invalid:true,recordEligible:false,invalidReason:'lap_rollback',rows:[{t:130,lapTime:0},{t:134.984,lapTime:4.984}]},
+  {id:11,number:11,partial:false,outlap:false,invalid:false,recordEligible:false,timingSource:'estimated',officialTime:121.500,rows:[{t:140,lapTime:0},{t:261.5,lapTime:121.500}]},
+  {id:12,number:12,partial:false,outlap:false,invalid:false,record_eligible:false,timing_source:'estimated',officialTime:120.000,rows:[{t:270,lapTime:0},{t:390,lapTime:120.000}]},
+  {id:14,number:14,partial:false,outlap:false,invalid:false,recordEligible:true,officialTime:128.068,rows:[{t:400,lapTime:0},{t:528.068,lapTime:128.068}]},
+ ];
+ assert.equal(isCompetitiveLap(laps[0]),true);
+ assert.equal(isCompetitiveLap(laps[1]),false);
+ assert.equal(isCompetitiveLap(laps[2]),false);
+ assert.equal(isCompetitiveLap(laps[3]),false);
+ assert.deepEqual(fastestLapIds(laps),[5]);
+ const summary=lapSummary(laps);
+ assert.equal(summary[0].best,true);
+ assert.equal(summary[0].delta,0);
+ assert.equal(summary[1].best,false);
+ assert.equal(summary[1].delta,null);
+ assert.equal(summary[2].best,false);
+ assert.equal(summary[2].delta,null);
+ assert.equal(summary[3].best,false);
+ assert.equal(summary[3].delta,null);
+ assert.equal(summary[4].best,false);
+ assert.ok(Math.abs(summary[4].delta-0.371)<1e-6);
+});
+
+test('sessions with zero eligible laps produce empty fastestLapIds and null deltas',()=>{
+ const {fastestLapIds,lapSummary}=require('../public/analysis-model.js');
+ const laps=[
+  {id:0,number:0,partial:false,outlap:false,invalid:false,recordEligible:false,officialTime:130.0,rows:[{t:0,lapTime:0},{t:130,lapTime:130}]},
+  {id:1,number:1,partial:false,outlap:false,invalid:false,record_eligible:false,officialTime:128.0,rows:[{t:130,lapTime:0},{t:258,lapTime:128}]},
+ ];
+ assert.deepEqual(fastestLapIds(laps),[]);
+ const summary=lapSummary(laps);
+ assert.ok(summary.every(r=>r.best===false&&r.delta===null&&r.recordEligible===false));
+});

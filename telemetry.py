@@ -234,51 +234,98 @@ def analyze(rows):
             return None, False
 
         crossing = is_valid_crossing(index)
+        if not crossing:
+            return None, False
+
         r_end = lrows[-1]
-        r_next = laps[index + 1]['rows'][0] if crossing else None
-        measured_dur = (r_next['t'] - lrows[0]['t']) if r_next is not None else (r_end['t'] - lrows[0]['t'])
+        r_next = laps[index + 1]['rows'][0]
+        measured_dur = r_next['t'] - lrows[0]['t']
         if measured_dur <= 0:
             measured_dur = max((r.get('lapTime') or 0.0 for r in lrows if _is_finite_num(r.get('lapTime'))), default=0.0)
         dt_step = _median_step(lrows)
         tol = max(0.35, min(1.5, 4.0 * max(dt_step, 1.0 / 60.0) + 0.005 * max(measured_dur, 0.0)))
         identical_tol = max(0.10, 2.5 * dt_step)
-        sdk_invalidated = False
+
+        nxt_rows = laps[index + 1]['rows']
+        raw_baseline = r_end.get('lapLastTime')
+        baseline = float(raw_baseline) if (_is_finite_num(raw_baseline) and raw_baseline > 0.0) else None
+        base_raw = r_end.get('lapLastTimeRaw')
+        base_raw_neg = _is_finite_num(base_raw) and base_raw < 0.0
+        base_completed = r_end.get('lapCompleted')
+
+        # Scan the full SDK publication window before accepting identical times or embedded fallbacks.
+        pub_window_s = 3.0
+        identical_min_window_s = 2.0
+        limit_t = r_next['t'] + pub_window_s
+
+        changed_val = None
+        invalidated_after_change = False
+        neg_confirmed = False
+        baseline_cleared = False
+        last_baseline_t = None
+        last_cand_t = r_next['t']
+
+        for cand in nxt_rows:
+            if cand['t'] > limit_t:
+                break
+            last_cand_t = cand['t']
+            cand_completed = cand.get('lapCompleted')
+            completed_inc = (
+                isinstance(base_completed, int) and not isinstance(base_completed, bool)
+                and isinstance(cand_completed, int) and not isinstance(cand_completed, bool)
+                and cand_completed > base_completed
+            )
+            raw_last = cand.get('lapLastTimeRaw')
+            val = cand.get('lapLastTime')
+            if _is_finite_num(raw_last) and raw_last < 0.0:
+                if changed_val is not None:
+                    invalidated_after_change = True
+                    changed_val = None
+                if (not base_raw_neg) or completed_inc or (cand['t'] >= r_next['t'] + 1.5):
+                    neg_confirmed = True
+            elif _is_finite_num(val) and val > 0.0:
+                val_f = float(val)
+                if baseline is None or abs(val_f - baseline) > 1e-5:
+                    changed_val = val_f
+                    invalidated_after_change = False
+                    neg_confirmed = False
+                    baseline_cleared = False
+                else:
+                    if not baseline_cleared and not invalidated_after_change:
+                        last_baseline_t = cand['t']
+            else:
+                if baseline is not None and changed_val is None:
+                    baseline_cleared = True
+
+        if invalidated_after_change or (changed_val is None and neg_confirmed):
+            return None, True
+        if changed_val is not None:
+            if abs(changed_val - measured_dur) <= tol:
+                return changed_val, False
+            return None, False
+        if baseline_cleared:
+            return None, False
+
+        full_window_seen = (last_cand_t - r_next['t']) >= identical_min_window_s
+        if (
+            baseline is not None
+            and last_baseline_t is not None
+            and full_window_seen
+            and (last_baseline_t - r_next['t']) >= identical_min_window_s
+            and abs(baseline - measured_dur) <= identical_tol
+        ):
+            return baseline, False
 
         for r in reversed(lrows):
             val = r.get('officialLapTime')
-            if _is_finite_num(val) and val > 0:
-                if abs(float(val) - measured_dur) <= tol:
-                    return float(val), False
-                break
-
-        if crossing:
-            nxt_rows = laps[index + 1]['rows']
-            baseline = r_end.get('lapLastTime')
-            base_completed = r_end.get('lapCompleted')
-            limit_t = r_next['t'] + 2.0
-            for cand in nxt_rows:
-                if cand['t'] > limit_t:
-                    break
-                cand_completed = cand.get('lapCompleted')
-                completed_inc = (
-                    isinstance(base_completed, int) and not isinstance(base_completed, bool)
-                    and isinstance(cand_completed, int) and not isinstance(cand_completed, bool)
-                    and cand_completed > base_completed
-                )
-                raw_last = cand.get('lapLastTimeRaw')
-                if _is_finite_num(raw_last) and raw_last < 0.0 and (completed_inc or cand['t'] >= r_next['t'] + 0.4):
-                    sdk_invalidated = True
-                    break
-                val = cand.get('lapLastTime')
-                if not (_is_finite_num(val) and val > 0):
-                    continue
-                if baseline is None or abs(float(val) - float(baseline)) > 1e-5:
-                    if abs(float(val) - measured_dur) <= tol:
-                        return float(val), False
-                    break
-                if (completed_inc or cand['t'] >= r_next['t'] + 0.5) and abs(float(val) - measured_dur) <= identical_tol:
-                    return float(val), False
-        return None, sdk_invalidated
+            if _is_finite_num(val) and val > 0.0:
+                val_f = float(val)
+                if abs(val_f - measured_dur) > tol:
+                    return None, False
+                if baseline is not None and abs(val_f - baseline) <= 1e-5 and not full_window_seen:
+                    return None, False
+                return val_f, False
+        return None, False
 
     def is_complete_non_iracing(index):
         lap = laps[index]
@@ -350,27 +397,28 @@ def analyze(rows):
             and _is_finite_num(lt0) and 0.0 <= lt0 <= 1.5
         )
 
-        # Clock integrity check (raw SDK clock + normalized lapTime).
+        # Clock integrity check (raw SDK clock + normalized lapTime). Outlaps starting in pit box may carry accumulated clock.
         clock_mismatch = False
-        raw_lt0 = r0.get('lapCurrentTimeRaw')
-        if _is_finite_num(raw_lt0):
-            if raw_lt0 < 0.0:
-                if not any(
-                    r['t'] <= r0['t'] + 1.0 and _is_finite_num(r.get('lapCurrentTimeRaw')) and r['lapCurrentTimeRaw'] >= 0.0
-                    for r in lrows[1:]
-                ):
-                    clock_mismatch = True
-            elif raw_lt0 > 2.0:
-                if not any(
-                    r['t'] <= r0['t'] + 1.0 and _is_finite_num(r.get('lapCurrentTimeRaw')) and 0.0 <= r['lapCurrentTimeRaw'] <= 2.0
-                    for r in lrows[1:]
-                ):
-                    clock_mismatch = True
-        if _is_finite_num(lt0) and not (0.0 <= lt0 <= max(1.5, 3.0 * dt_step)):
-            clock_mismatch = True
-        if not _is_finite_num(lt0) or max_lt <= 0.0:
-            if official is None and index == len(laps) - 1:
+        if not is_outlap:
+            raw_lt0 = r0.get('lapCurrentTimeRaw')
+            if _is_finite_num(raw_lt0):
+                if raw_lt0 < 0.0:
+                    if not any(
+                        r['t'] <= r0['t'] + 1.0 and _is_finite_num(r.get('lapCurrentTimeRaw')) and r['lapCurrentTimeRaw'] >= 0.0
+                        for r in lrows[1:]
+                    ):
+                        clock_mismatch = True
+                elif raw_lt0 > 2.0:
+                    if not any(
+                        r['t'] <= r0['t'] + 1.0 and _is_finite_num(r.get('lapCurrentTimeRaw')) and 0.0 <= r['lapCurrentTimeRaw'] <= 2.0
+                        for r in lrows[1:]
+                    ):
+                        clock_mismatch = True
+            if _is_finite_num(lt0) and not (0.0 <= lt0 <= max(1.5, 3.0 * dt_step)):
                 clock_mismatch = True
+            if not _is_finite_num(lt0) or max_lt <= 0.0:
+                if official is None and index == len(laps) - 1:
+                    clock_mismatch = True
 
         # Physical start/end coverage check (no blind 5% / 90% loss on long tracks).
         first_pct = r0.get('lapDistPct')

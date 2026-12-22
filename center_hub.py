@@ -228,7 +228,7 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.21',
+        agent_version='0.3.22',
         heartbeat_interval=5.0,
         http_opener=None,
         on_heartbeat=None,
