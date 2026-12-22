@@ -65,6 +65,7 @@ class Recorder:
         self.block_auto = False
         self.segment = None
         self.paused_video = None
+        self._reconcile_state = None
         self.error = None
         self.last_saved = None
         self.revision = 0
@@ -328,6 +329,7 @@ class Recorder:
             self.last_row = None
             self.segment = None
             self.paused_video = None
+            self._reconcile_state = None
             self.negative_since = None
             self.inactive_since = None
             self.error = None
@@ -378,29 +380,163 @@ class Recorder:
             self.mode = 'armed' if self.auto else 'idle'
             self.segment = None
             self.paused_video = None
+            self._reconcile_state = None
             self.negative_since = None
             raise
+
+    def _finalize_pending_reconcile(self):
+        st = getattr(self, '_reconcile_state', None)
+        if not st:
+            return
+        seg = st['segment']
+        diag = seg.setdefault('syncDiag', {})
+        diag['resumePendingReconcile'] = False
+        diag['reconcileTimedOut'] = True
+        diag['syncQuality'] = 'uncertain'
+        seg['syncUncertain'] = True
+        self._reconcile_state = None
+
+    def _maybe_reconcile_segment(self, wall):
+        st = getattr(self, '_reconcile_state', None)
+        if not st or self.segment is not st['segment']:
+            return
+        if wall - st['started_wall'] > st['max_window']:
+            self._finalize_pending_reconcile()
+            self.persist()
+            return
+        if wall - st['last_poll_wall'] < st['poll_interval']:
+            return
+        st['last_poll_wall'] = wall
+        try:
+            sample = self.obs.anchor()
+        except Exception:
+            return
+        if not isinstance(sample, dict) or not sample.get('active') or sample.get('paused'):
+            return
+        baseline = st['baseline']
+        vid = sample.get('video')
+        swall = sample.get('wall')
+        unc = sample.get('uncertainty') or 0.0
+        if not (isinstance(vid, (int, float)) and isinstance(swall, (int, float))):
+            return
+        if baseline is not None and vid <= baseline + 1e-6:
+            return
+        # Guard against backwards clock jump on recovery sample
+        prev_video = st['samples'][-1][1] if st['samples'] else (baseline or 0.0)
+        if vid < prev_video - 1e-6:
+            return
+        est_t = self.t + max(0.0, float(swall) - float(wall))
+        st['samples'].append((float(swall), float(vid), float(unc), est_t))
+        off = float(vid) - float(swall) - float(unc)
+        if st['best_offset'] is None or off - st['best_offset'] > 0.015:
+            st['best_offset'] = off
+            st['last_jump_wall'] = float(swall)
+            st['steps_since_jump'] = 0
+        elif float(vid) > prev_video + 1e-6:
+            st['steps_since_jump'] += 1
+        if st['steps_since_jump'] >= 3 and (float(swall) - st['last_jump_wall']) >= 0.25:
+            seg = st['segment']
+            old_vs = float(seg['videoStart'])
+            best_swall, best_vid, best_unc, best_t = max(
+                st['samples'], key=lambda item: item[1] - item[0] - item[2]
+            )
+            new_vs = best_vid - (best_t - seg['tStart'])
+            prev_video_end = st['prev_video_end']
+            clamped = False
+            if prev_video_end is not None and new_vs < prev_video_end:
+                new_vs = prev_video_end
+                clamped = True
+            new_vs = round(new_vs, 6)
+            seg['videoStart'] = new_vs
+            seg.pop('syncUncertain', None)
+            diag = seg.setdefault('syncDiag', {})
+            diag['resumePendingReconcile'] = False
+            diag['resumeAdvanced'] = True
+            diag['resumeStable'] = True
+            diag['clamped'] = clamped
+            diag['reconciledAt'] = round(self.t, 3)
+            diag['reconcileDeltaMs'] = round(1000.0 * (new_vs - old_vs), 1)
+            diag['syncQuality'] = 'reconciled'
+            if prev_video_end is not None:
+                diag['videoGapFromPrev'] = round(new_vs - prev_video_end, 6)
+            self._reconcile_state = None
+            self.persist()
 
     def set_segment(self, anchor, wall, baseline=None):
         # Only backdate coverage by footage actually confirmed since start or
         # the confirmed pause. Never subtract the entire cumulative OBS duration
         # on resume. Timestamped queued UDP packets remain on their receive clock.
-        anchor_t = self.t + max(0, anchor['wall']-wall)
-        footage = max(0, anchor['video']-baseline) if baseline is not None else 0
-        coverage_start = max(self.t, anchor_t-footage)
+        prev_video_end = None
+        if self.meta.get('syncSegments'):
+            prev = self.meta['syncSegments'][-1]
+            prev_video_end = prev['videoStart'] + max(0.0, prev['tEnd'] - prev['tStart'])
+        candidates = []
+        for val in (baseline, anchor.get('resumeBaseline'), prev_video_end):
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                candidates.append(float(val))
+        effective_baseline = max(candidates) if candidates else None
+        pending_reconcile = bool(anchor.get('resumePendingReconcile')) or (anchor.get('resumeAdvanced') is False)
+        clamped = False
+        if anchor.get('resumeAdvanced') is False:
+            # Frozen outputDuration: keep segment anchored at resume start (never shift tStart forward).
+            coverage_start = self.t
+            raw_video_start = effective_baseline if effective_baseline is not None else anchor['video']
+            video_start = raw_video_start
+            if prev_video_end is not None and anchor['video'] < prev_video_end:
+                clamped = True
+        else:
+            anchor_t = self.t + max(0, anchor['wall']-wall)
+            footage = max(0, anchor['video']-effective_baseline) if effective_baseline is not None else 0
+            coverage_start = max(self.t, anchor_t-footage)
+            raw_video_start = anchor['video']+coverage_start-anchor_t
+            video_start = raw_video_start
+            if prev_video_end is not None and video_start < prev_video_end:
+                video_start = prev_video_end
+                clamped = True
         self.segment = dict(tStart=coverage_start, tEnd=coverage_start,
-                            videoStart=anchor['video']+coverage_start-anchor_t,
+                            videoStart=video_start,
                             uncertainty=anchor['uncertainty'], wallAnchor=anchor['wall'])
+        if pending_reconcile:
+            self.segment['syncUncertain'] = True
+        if prev_video_end is not None or anchor.get('resumeBaseline') is not None or pending_reconcile:
+            self.segment['syncDiag'] = dict(
+                resumeBaseline=anchor.get('resumeBaseline'),
+                resumeAdvanced=anchor.get('resumeAdvanced'),
+                resumeStable=anchor.get('resumeStable'),
+                resumeAdvanceWait=anchor.get('resumeAdvanceWait'),
+                resumePendingReconcile=pending_reconcile,
+                videoGapFromPrev=round(video_start - prev_video_end, 6) if prev_video_end is not None else None,
+                clamped=clamped,
+                anchorMethod=anchor.get('method'),
+                syncQuality='uncertain' if pending_reconcile else 'verified',
+            )
         if anchor.get('observations'):
             self.segment['anchorObservations'] = anchor['observations']
             self.segment['anchorMethod'] = anchor['method']
         self.meta['syncSegments'].append(self.segment)
         if self.meta['syncState'] != 'error':
             self.meta['syncState'] = 'estimated'
+        if pending_reconcile:
+            self._reconcile_state = dict(
+                segment=self.segment,
+                prev_video_end=prev_video_end,
+                baseline=effective_baseline,
+                started_wall=wall,
+                last_poll_wall=wall,
+                max_window=5.0,
+                poll_interval=0.20,
+                samples=[],
+                last_jump_wall=None,
+                best_offset=None,
+                steps_since_jump=0,
+            )
+        else:
+            self._reconcile_state = None
 
     def pause(self, reason='silence'):
         if self.mode != 'recording':
             return
+        self._finalize_pending_reconcile()
         self.mode = 'paused'
         self.meta['events'].append(dict(type='pause', t=self.t, reason=reason))
         anchor = self.obs_call('pause')
@@ -488,6 +624,7 @@ class Recorder:
             self._quarantine_video(self.meta, 'obs-stop-unconfirmed')
         if path and not self.meta.get('videoQuarantined'):
             self.meta['videoPath'] = path
+        self._finalize_pending_reconcile()
         self.meta['ended'] = time.time()
         self.meta['duration'] = self.t
         self.meta['events'].append(dict(type='end', t=self.t, reason=reason))
@@ -616,6 +753,8 @@ class Recorder:
         if self.authorization_provider is not None and self.authorization_provider() != authorization:
             self.finish('hub-auth-lost')
             return
+        if not resumed and getattr(self, '_reconcile_state', None) is not None:
+            self._maybe_reconcile_segment(wall)
         if adapter.update_metadata(self.meta, row):
             self.persist()
         row = dict(row, t=self.t, wall=wall, breakBefore=resumed,

@@ -459,7 +459,7 @@ def _video_time_for(meta, t, prefer_latest=False):
         v_start = seg.get('videoStart')
         if not (is_finite_number(t_start) and is_finite_number(t_end) and is_finite_number(v_start)):
             continue
-        if float(t_start) <= t <= float(t_end):
+        if float(t_start) - 1e-6 <= t <= float(t_end) + 1e-6:
             return float(v_start) + (t - float(t_start))
     return None
 

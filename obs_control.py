@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import socket
 import time
@@ -154,7 +155,15 @@ class OBS:
     ANCHOR_INTERVAL = .01
     PAUSE_DRAIN_TOLERANCE_MS = 1500
     PAUSE_SETTLE_POLL = .05
-    PAUSE_SETTLE_ROUNDS = 4
+    PAUSE_SETTLE_ROUNDS = 8
+    PAUSE_SETTLE_STABLE = 2
+    RESUME_POLL = .025
+    RESUME_FROZEN_TIMEOUT = .50
+    RESUME_MIN_WINDOW = .45
+    RESUME_STABLE_STEPS = 4
+    RESUME_POST_JUMP_QUIET = .12
+    RESUME_MAX_WAIT = .90
+    RESUME_CLIMB_EPS = .015
     def __init__(self):
         self.ws = None
         self.owned = False
@@ -1065,22 +1074,115 @@ class OBS:
                 raise ValueError(message)
             time.sleep(self.STATE_POLL)
 
-    def settled_anchor(self, anchor):
+    def settled_anchor(self, anchor, min_video=None, wait_advance=False):
         # outputDuration is an encoded-frame counter, not a continuously running
         # clock. Sample across several frame ticks; prefer the freshest lower
         # bound rather than an arbitrary point on its staircase. Keep the
         # observations for diagnosis; this cannot measure game capture latency.
-        samples = [anchor]
-        for _ in range(self.ANCHOR_SAMPLES - 1):
-            time.sleep(self.ANCHOR_INTERVAL)
+        if not wait_advance:
+            samples = [anchor]
+            for _ in range(self.ANCHOR_SAMPLES - 1):
+                time.sleep(self.ANCHOR_INTERVAL)
+                sample = self.anchor()
+                if not sample['active'] or sample['paused']:
+                    raise ValueError('OBS cambió de estado durante la sincronización')
+                if sample['video'] < samples[-1]['video']:
+                    raise ValueError('El reloj de grabación de OBS retrocedió')
+                samples.append(sample)
+            best = max(samples, key=lambda a: a['video']-a['wall']-a['uncertainty'])
+            return dict(best, observations=samples, method='encoded-frame-samples-v1')
+
+        fast = self.STATE_TIMEOUT < 1.0
+        first_unpaused = anchor
+        start_wall = anchor['wall']
+        baseline = float(min_video) if (min_video is not None and math.isfinite(float(min_video))) else None
+        poll = min(self.STATE_POLL, self.RESUME_POLL) if fast else self.RESUME_POLL
+        frozen_timeout = min(self.STATE_TIMEOUT, self.RESUME_FROZEN_TIMEOUT) if fast else self.RESUME_FROZEN_TIMEOUT
+        min_window = min(self.STATE_TIMEOUT, self.RESUME_MIN_WINDOW) if fast else self.RESUME_MIN_WINDOW
+        post_jump_quiet = min(self.STATE_TIMEOUT * 0.25, self.RESUME_POST_JUMP_QUIET) if fast else self.RESUME_POST_JUMP_QUIET
+        max_wait = min(self.STATE_TIMEOUT, self.RESUME_MAX_WAIT) if fast else self.RESUME_MAX_WAIT
+        stable_steps = 2 if fast else self.RESUME_STABLE_STEPS
+
+        all_samples = [first_unpaused]
+        post_samples = []
+        last_sample = first_unpaused
+        advanced = baseline is None or first_unpaused['video'] > baseline + 1e-6
+        wait_sec = 0.0
+        best_post_offset = None
+        last_jump_wall = None
+        steps_since_jump = 0
+        stable = False
+
+        if advanced:
+            post_samples.append(first_unpaused)
+            best_post_offset = first_unpaused['video'] - first_unpaused['wall'] - first_unpaused['uncertainty']
+            last_jump_wall = first_unpaused['wall']
+
+        deadline_wall = start_wall + max_wait
+        while True:
+            now_elapsed = max(0.0, last_sample['wall'] - start_wall)
+            if not advanced and (now_elapsed >= frozen_timeout or (fast and len(all_samples) >= self.ANCHOR_SAMPLES)):
+                break
+            if advanced and now_elapsed >= min_window and steps_since_jump >= stable_steps and (last_sample['wall'] - last_jump_wall) >= post_jump_quiet:
+                stable = True
+                break
+            if last_sample['wall'] >= deadline_wall or (fast and len(all_samples) >= self.ANCHOR_SAMPLES * 2):
+                break
+            time.sleep(poll)
             sample = self.anchor()
             if not sample['active'] or sample['paused']:
                 raise ValueError('OBS cambió de estado durante la sincronización')
-            if sample['video'] < samples[-1]['video']:
+            if sample['video'] < last_sample['video']:
                 raise ValueError('El reloj de grabación de OBS retrocedió')
-            samples.append(sample)
-        best = max(samples, key=lambda a: a['video']-a['wall']-a['uncertainty'])
-        return dict(best, observations=samples, method='encoded-frame-samples-v1')
+            prev_video = last_sample['video']
+            last_sample = sample
+            all_samples.append(sample)
+            if not advanced:
+                if sample['video'] > baseline + 1e-6:
+                    advanced = True
+                    wait_sec = max(0.0, sample['wall'] - start_wall)
+                    post_samples.append(sample)
+                    best_post_offset = sample['video'] - sample['wall'] - sample['uncertainty']
+                    last_jump_wall = sample['wall']
+                    steps_since_jump = 0
+                continue
+            post_samples.append(sample)
+            sample_offset = sample['video'] - sample['wall'] - sample['uncertainty']
+            if best_post_offset is None or sample_offset - best_post_offset > self.RESUME_CLIMB_EPS:
+                best_post_offset = sample_offset
+                last_jump_wall = sample['wall']
+                steps_since_jump = 0
+            elif sample['video'] > prev_video + 1e-6:
+                steps_since_jump += 1
+
+        if not advanced:
+            elapsed = max(0.0, last_sample['wall'] - start_wall)
+            return dict(
+                first_unpaused,
+                observations=all_samples,
+                method='resume-frozen-fallback-v2',
+                resumeBaseline=baseline,
+                resumeAdvanced=False,
+                resumeStable=False,
+                resumePendingReconcile=True,
+                resumeAdvanceWait=round(elapsed, 4),
+                anchorSpread=0.0,
+            )
+
+        settled_pool = [a for a in post_samples if last_jump_wall is None or a['wall'] >= last_jump_wall] or post_samples
+        offsets = [a['video'] - a['wall'] - a['uncertainty'] for a in settled_pool]
+        best = max(post_samples, key=lambda a: a['video'] - a['wall'] - a['uncertainty'])
+        return dict(
+            best,
+            observations=post_samples,
+            method='resume-frame-settle-v2',
+            resumeBaseline=baseline,
+            resumeAdvanced=True,
+            resumeStable=stable,
+            resumePendingReconcile=(not stable),
+            resumeAdvanceWait=round(wait_sec, 4),
+            anchorSpread=round(max(offsets) - min(offsets), 4),
+        )
 
     def start(self):
         if not self.enabled:
@@ -1134,15 +1236,21 @@ class OBS:
             self.request('PauseRecord')
         anchor = self.wait_state(True, True, 'OBS no confirmó la pausa; revisa el modo de salida')
         if self.ANCHOR_SAMPLES > 1:
+            poll = min(self.STATE_POLL, self.PAUSE_SETTLE_POLL) if self.STATE_TIMEOUT < 1.0 else self.PAUSE_SETTLE_POLL
+            stable = 0
             for _ in range(self.PAUSE_SETTLE_ROUNDS):
-                time.sleep(self.PAUSE_SETTLE_POLL)
+                time.sleep(poll)
                 sample = self.anchor()
                 if not sample['active'] or not sample['paused']:
                     break
                 if sample['video'] == anchor['video']:
                     anchor = sample
-                    break
-                anchor = sample
+                    stable += 1
+                    if stable >= self.PAUSE_SETTLE_STABLE:
+                        break
+                else:
+                    anchor = sample
+                    stable = 0
         self._paused_duration = self.last_record_status['outputDuration']
         return anchor
 
@@ -1152,10 +1260,21 @@ class OBS:
         status = self.request('GetRecordStatus')
         if not self._reconcile_owned(status):
             raise ValueError('OBS cambió de grabación antes de reanudar')
+        status_dur_ms = status.get('outputDuration')
+        candidates_ms = []
+        if isinstance(status_dur_ms, (int, float)) and not isinstance(status_dur_ms, bool) and math.isfinite(status_dur_ms) and status_dur_ms >= 0:
+            candidates_ms.append(float(status_dur_ms))
+        if isinstance(self._paused_duration, (int, float)) and not isinstance(self._paused_duration, bool) and math.isfinite(self._paused_duration) and self._paused_duration >= 0:
+            candidates_ms.append(float(self._paused_duration))
+        pre_resume_video = round(max(candidates_ms) / 1000.0, 6) if candidates_ms else None
         self._paused_duration = None
         if status.get('outputPaused'):
             self.request('ResumeRecord')
-        return self.settled_anchor(self.wait_state(True, False, 'OBS no confirmó la reanudación'))
+        return self.settled_anchor(
+            self.wait_state(True, False, 'OBS no confirmó la reanudación'),
+            min_video=pre_resume_video,
+            wait_advance=True,
+        )
 
     def stop(self):
         if not self.owned:

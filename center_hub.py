@@ -202,16 +202,31 @@ def _clean_vertex_meta(meta):
         # Only the terminal pause is retained. A resume clears it in Recorder.
         cleaned['ended'] = min(meta['ended'], meta['capturePausedAt'])
     segments = meta.get('syncSegments')
+    has_sync_meta = False
     if isinstance(segments, list) and segments:
         compact_segs = []
         for seg in segments:
             if not isinstance(seg, dict):
                 continue
             compact = {k: seg[k] for k in ('tStart', 'tEnd', 'videoStart', 'uncertainty') if k in seg and seg[k] is not None}
+            if seg.get('syncUncertain') is True:
+                compact['syncUncertain'] = True
+                has_sync_meta = True
+            if isinstance(seg.get('syncDiag'), dict) and seg['syncDiag']:
+                compact['syncDiag'] = dict(seg['syncDiag'])
+                has_sync_meta = True
             if 'tStart' in compact and 'tEnd' in compact and 'videoStart' in compact:
                 compact_segs.append(compact)
         if compact_segs:
             cleaned['syncSegments'] = compact_segs
+            from sync_calibration import diagnose_sync_segments
+            diag = diagnose_sync_segments(cleaned)
+            if not diag['healthy'] or has_sync_meta:
+                cleaned['syncHealth'] = dict(
+                    healthy=diag['healthy'],
+                    issueCount=len(diag['issues']),
+                    issues=diag['issues'],
+                )
     return cleaned
 
 
@@ -242,7 +257,7 @@ class CenterHubSync:
         config,
         data_dir,
         status_provider,
-        agent_version='0.3.24',
+        agent_version='0.3.25',
         heartbeat_interval=5.0,
         http_opener=None,
         on_heartbeat=None,

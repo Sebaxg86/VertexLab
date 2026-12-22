@@ -80,7 +80,7 @@ def import_sessions(source, data):
         raise ValueError('No se pudo importar el ZIP: ' + str(error)) from error
 META_KEYS = {'id', 'name', 'created', 'ended', 'duration', 'offset', 'version',
              'carOrdinal', 'carClass', 'carPI', 'automatic', 'events',
-             'syncSegments', 'syncState', 'featured'} | set(PORTABLE_MULTI_SIM_META_KEYS)
+             'syncSegments', 'syncState', 'syncHealth', 'featured'} | set(PORTABLE_MULTI_SIM_META_KEYS)
 
 
 def json_bytes(value):
